@@ -22,18 +22,18 @@ agent resumes. Works on a phone (tap = mouse, field tap opens your phone keyboar
 
 ## Install
 
-**Latest release: [v0.2.0](https://github.com/goldfanatictrader/browser-use/releases/tag/v0.2.0)** ·
+**Latest release: [v0.3.0](https://github.com/goldfanatictrader/browser-use/releases/tag/v0.3.0)** ·
 [all releases](https://github.com/goldfanatictrader/browser-use/releases) ·
-[SHA256SUMS](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/SHA256SUMS.txt)
+[SHA256SUMS](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/SHA256SUMS.txt)
 
 | Platform | full — Chrome + cloudflared built in | lite — downloads Chrome on first run |
 |---|---|---|
-| Linux x64 | [x86_64-unknown-linux-gnu.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-x86_64-unknown-linux-gnu.tar.gz) · 235 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-x86_64-unknown-linux-gnu-lite.tar.gz) · 9 MB |
-| Linux arm64 | [aarch64-unknown-linux-gnu.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-aarch64-unknown-linux-gnu.tar.gz) · 219 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-aarch64-unknown-linux-gnu-lite.tar.gz) · 8 MB |
-| macOS Apple Silicon | [aarch64-apple-darwin.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-aarch64-apple-darwin.tar.gz) · 229 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-aarch64-apple-darwin-lite.tar.gz) · 8 MB |
-| macOS Intel | [x86_64-apple-darwin.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-x86_64-apple-darwin.tar.gz) · 243 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-x86_64-apple-darwin-lite.tar.gz) · 8 MB |
-| Windows x64 | [x86_64-pc-windows-msvc.zip](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-x86_64-pc-windows-msvc.zip) · 242 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-x86_64-pc-windows-msvc-lite.zip) · 9 MB |
-| Windows ARM64 | [aarch64-pc-windows-msvc.zip](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-aarch64-pc-windows-msvc.zip) · 241 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.2.0/browser-use-mcp-v0.2.0-aarch64-pc-windows-msvc-lite.zip) · 8 MB |
+| Linux x64 | [x86_64-unknown-linux-gnu.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-x86_64-unknown-linux-gnu.tar.gz) · 235 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-x86_64-unknown-linux-gnu-lite.tar.gz) · 9 MB |
+| Linux arm64 | [aarch64-unknown-linux-gnu.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-aarch64-unknown-linux-gnu.tar.gz) · 220 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-aarch64-unknown-linux-gnu-lite.tar.gz) · 8 MB |
+| macOS Apple Silicon | [aarch64-apple-darwin.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-aarch64-apple-darwin.tar.gz) · 229 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-aarch64-apple-darwin-lite.tar.gz) · 8 MB |
+| macOS Intel | [x86_64-apple-darwin.tar.gz](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-x86_64-apple-darwin.tar.gz) · 243 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-x86_64-apple-darwin-lite.tar.gz) · 8 MB |
+| Windows x64 | [x86_64-pc-windows-msvc.zip](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-x86_64-pc-windows-msvc.zip) · 242 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-x86_64-pc-windows-msvc-lite.zip) · 9 MB |
+| Windows ARM64 | [aarch64-pc-windows-msvc.zip](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-aarch64-pc-windows-msvc.zip) · 241 MB | [lite](https://github.com/goldfanatictrader/browser-use/releases/download/v0.3.0/browser-use-mcp-v0.3.0-aarch64-pc-windows-msvc-lite.zip) · 8 MB |
 
 **full** works offline out of the box (recommended). **lite** is small but fetches Chrome for Testing on first
 run; Linux arm64 lite needs `--chrome <path>` because Chrome for Testing has no arm64 Linux build.
@@ -43,7 +43,7 @@ run; Linux arm64 lite needs `--chrome <path>` because Chrome for Testing has no 
 Linux / macOS (auto-detects OS and CPU):
 
 ```bash
-V=v0.2.0
+V=v0.3.0
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)  T=x86_64-unknown-linux-gnu ;;
   Linux-aarch64) T=aarch64-unknown-linux-gnu ;;
@@ -59,7 +59,7 @@ browser-use-mcp --version
 Windows (PowerShell):
 
 ```powershell
-$V = "v0.2.0"
+$V = "v0.3.0"
 $T = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 Invoke-WebRequest "https://github.com/goldfanatictrader/browser-use/releases/download/$V/browser-use-mcp-$V-$T.zip" -OutFile bum.zip
 Expand-Archive bum.zip -DestinationPath "$env:LOCALAPPDATA\browser-use-mcp" -Force
@@ -70,7 +70,7 @@ Linux servers need Chrome's shared libraries (`libnss3 libgbm1 libgtk-3-0 …`; 
 
 ## Connect to your agent
 
-The binary configures agents for you (v0.2.0+):
+The binary configures agents for you (v0.3.0+):
 
 ```bash
 browser-use-mcp agents                 # list supported agents (✓ = installed on this machine)
@@ -253,7 +253,7 @@ Agents can do the same with the `server_update` tool. Restart the server (or rec
 ## Releasing
 
 CI does not build on ordinary pushes. To publish a release, bump `version` in `Cargo.toml`, push, then either
-open **Actions → build & release → Run workflow**, or push a tag (`git tag v0.2.0 && git push origin v0.2.0`).
+open **Actions → build & release → Run workflow**, or push a tag (`git tag v0.3.0 && git push origin v0.3.0`).
 The workflow builds all 6 targets (full + lite) and publishes the GitHub release.
 
 ## Build from source
