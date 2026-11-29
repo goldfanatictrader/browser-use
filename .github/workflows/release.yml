@@ -1,0 +1,130 @@
+name: build & release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu,  os: ubuntu-22.04,     chrome: cft:linux64,   cloudflared: cloudflared-linux-amd64,       ext: "" }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, chrome: playwright,    cloudflared: cloudflared-linux-arm64,       ext: "" }
+          - { target: x86_64-apple-darwin,       os: macos-14,         chrome: cft:mac-x64,   cloudflared: cloudflared-darwin-amd64.tgz,  ext: "" }
+          - { target: aarch64-apple-darwin,      os: macos-14,         chrome: cft:mac-arm64, cloudflared: cloudflared-darwin-arm64.tgz,  ext: "" }
+          - { target: x86_64-pc-windows-msvc,    os: windows-latest,   chrome: cft:win64,     cloudflared: cloudflared-windows-amd64.exe, ext: ".exe" }
+          # Windows on ARM runs the x64 Chrome/cloudflared through built-in emulation
+          - { target: aarch64-pc-windows-msvc,   os: windows-latest,   chrome: cft:win64,     cloudflared: cloudflared-windows-amd64.exe, ext: ".exe" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build (lite — downloads Chrome on first run)
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/browser-use-mcp${{ matrix.ext }} dist/lite-bin${{ matrix.ext }}
+
+      - name: Fetch Chrome to embed
+        run: |
+          mkdir -p embed
+          if [[ "${{ matrix.chrome }}" == cft:* ]]; then
+            plat="${{ matrix.chrome }}"; plat="${plat#cft:}"
+            curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json -o cft.json
+            url=$(python3 -c "import json,sys; d=json.load(open('cft.json'))['channels']['Stable']; print([x['url'] for x in d['downloads']['chrome'] if x['platform']==sys.argv[1]][0])" "$plat")
+            ver=$(python3 -c "import json; print(json.load(open('cft.json'))['channels']['Stable']['version'])")
+            curl -fsSL "$url" -o embed/chrome.zip
+            echo "BUM_CHROME_ID=cft-$plat-$ver" >> "$GITHUB_ENV"
+          else
+            # Linux arm64: Chrome for Testing has no build → Playwright's Chromium arm64 build
+            npx -y playwright@latest install chromium
+            dir=$(ls -d ~/.cache/ms-playwright/chromium-*/ | grep -v headless | head -1)
+            rev=$(basename "$dir")
+            (cd "$dir" && zip -qry "$GITHUB_WORKSPACE/embed/chrome.zip" .)
+            echo "BUM_CHROME_ID=playwright-$rev-arm64" >> "$GITHUB_ENV"
+          fi
+          echo "BUM_CHROME_ZIP=$GITHUB_WORKSPACE/embed/chrome.zip" >> "$GITHUB_ENV"
+          ls -la embed
+
+      - name: Fetch cloudflared to embed
+        run: |
+          base=https://github.com/cloudflare/cloudflared/releases/latest/download
+          name="${{ matrix.cloudflared }}"
+          if [[ "$name" == *.tgz ]]; then
+            curl -fsSL "$base/$name" -o cf.tgz && tar -xzf cf.tgz -C embed && mv embed/cloudflared embed/cloudflared.bin
+          else
+            curl -fsSL "$base/$name" -o embed/cloudflared.bin
+          fi
+          echo "BUM_CLOUDFLARED_BIN=$GITHUB_WORKSPACE/embed/cloudflared.bin" >> "$GITHUB_ENV"
+
+      - name: Build (full — Chrome + cloudflared built in)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          v="${GITHUB_REF_NAME//\//-}"
+          for kind in full lite; do
+            name="browser-use-mcp-$v-${{ matrix.target }}"
+            [[ $kind == lite ]] && name="$name-lite"
+            mkdir -p "pkg/$name"
+            if [[ $kind == full ]]; then
+              cp target/${{ matrix.target }}/release/browser-use-mcp${{ matrix.ext }} "pkg/$name/"
+            else
+              cp dist/lite-bin${{ matrix.ext }} "pkg/$name/browser-use-mcp${{ matrix.ext }}"
+            fi
+            cp README.md LICENSE "pkg/$name/"
+            if [[ "${{ runner.os }}" == "Windows" ]]; then
+              (cd pkg && 7z a -tzip -mx=5 "../dist/$name.zip" "$name" > /dev/null)
+            else
+              tar -C pkg -czf "dist/$name.tar.gz" "$name"
+            fi
+          done
+          rm -f dist/lite-bin*
+          cd dist && for f in *; do
+            if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
+          done > "SHA256SUMS-${{ matrix.target }}.txt"
+          ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cat dist/SHA256SUMS-*.txt > dist/SHA256SUMS.txt && rm dist/SHA256SUMS-*.txt && ls -la dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

@@ -1,0 +1,959 @@
+//! Chrome instances (one per profile), sessions, tabs, windows, screencast hubs.
+use crate::{
+    Config,
+    control::{Control, Touch},
+    db::{Db, SessionRow, now_ms},
+    js,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use chromiumoxide::{
+    Browser, BrowserConfig, Page,
+    cdp::browser_protocol::{
+        browser::{BrowserContextId, CloseParams, GetWindowForTargetParams},
+        page::{
+            EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat, StartScreencastParams,
+            StopScreencastParams,
+        },
+        target::{CreateBrowserContextParams, CreateTargetParams, EventTargetCreated, EventTargetDestroyed, GetTargetsParams, TargetId},
+    },
+};
+use futures::StreamExt;
+use parking_lot::{Mutex, RwLock};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+use tokio::sync::{OnceCell, broadcast};
+
+#[derive(Clone)]
+pub struct Frame {
+    pub tab: String,
+    pub jpeg: Arc<Vec<u8>>,
+    pub meta: Value,
+}
+
+#[derive(Clone)]
+pub struct Bus {
+    pub events: broadcast::Sender<Arc<Value>>,
+    pub frames: broadcast::Sender<Frame>,
+}
+
+impl Bus {
+    pub fn new() -> Self {
+        Self { events: broadcast::channel(1024).0, frames: broadcast::channel(4).0 }
+    }
+    pub fn emit(&self, v: Value) {
+        let _ = self.events.send(Arc::new(v));
+    }
+}
+
+pub struct Instance {
+    pub key: String,
+    pub browser: Browser,
+    /// headless UA with "HeadlessChrome" replaced (sites block the headless token)
+    pub ua: Option<String>,
+    /// host:port of Chrome's DevTools HTTP endpoint (for the DevTools proxy)
+    pub devtools: String,
+    tmp_dir: Option<PathBuf>,
+}
+
+pub struct Session {
+    pub id: String,
+    pub profile: String,
+    pub incognito: bool,
+    pub label: Option<String>,
+    pub context_id: Option<BrowserContextId>,
+    pub instance: Arc<Instance>,
+    pub tabs: RwLock<Vec<String>>,
+    pub current: RwLock<Option<String>>,
+    pub control: Control,
+}
+
+pub struct Tab {
+    pub id: String,
+    pub session_id: String,
+    pub page: Page,
+    pub window_id: Option<i64>,
+    pub log: Arc<crate::tablog::TabLog>,
+}
+
+struct Cast {
+    viewers: usize,
+    task: tokio::task::JoinHandle<()>,
+}
+
+pub struct Manager {
+    pub cfg: Arc<Config>,
+    pub db: Db,
+    pub bus: Bus,
+    me: Weak<Manager>,
+    exe: OnceCell<PathBuf>,
+    instances: tokio::sync::Mutex<HashMap<String, Arc<Instance>>>,
+    sessions: RwLock<HashMap<String, Arc<Session>>>,
+    order: RwLock<Vec<String>>,
+    tabs: RwLock<HashMap<String, Arc<Tab>>>,
+    current_session: RwLock<Option<String>>,
+    casts: Mutex<HashMap<String, Cast>>,
+    create_lock: tokio::sync::Mutex<()>,
+    last_state: Mutex<String>,
+    downloads: Mutex<Vec<Value>>,
+}
+
+const INCOGNITO_KEY: &str = "__incognito";
+
+impl Manager {
+    pub fn new(cfg: Arc<Config>, db: Db, bus: Bus) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            cfg,
+            db,
+            bus,
+            me: me.clone(),
+            exe: OnceCell::new(),
+            instances: Default::default(),
+            sessions: Default::default(),
+            order: Default::default(),
+            tabs: Default::default(),
+            current_session: Default::default(),
+            casts: Default::default(),
+            create_lock: Default::default(),
+            last_state: Default::default(),
+            downloads: Default::default(),
+        })
+    }
+
+    fn me(&self) -> Arc<Manager> {
+        self.me.upgrade().expect("manager alive")
+    }
+
+    async fn exe(&self) -> Result<PathBuf> {
+        self.exe
+            .get_or_try_init(|| crate::chrome::resolve(&self.cfg.data_dir, self.cfg.chrome.clone()))
+            .await
+            .cloned()
+    }
+
+    // ---------------------------------------------------------------- instances
+
+    async fn instance(&self, profile: &str, incognito: bool) -> Result<Arc<Instance>> {
+        let key = if incognito { INCOGNITO_KEY.to_string() } else { profile.to_string() };
+        let mut map = self.instances.lock().await;
+        if let Some(i) = map.get(&key) {
+            return Ok(i.clone());
+        }
+        let exe = self.exe().await?;
+        let (udd, tmp) = if incognito {
+            let d = self.cfg.data_dir.join("tmp").join(format!("incognito-{}", uuid::Uuid::new_v4()));
+            (d.clone(), Some(d))
+        } else {
+            (self.cfg.data_dir.join("profiles").join(profile), None)
+        };
+        std::fs::create_dir_all(&udd)?;
+        clear_stale_lock(&udd);
+        let (w, h) = self.cfg.window;
+        // Our own flag set (chromiumoxide's defaults add --enable-automation and --disable-extensions).
+        let mut exts = if incognito { vec![] } else { self.db.extensions(profile).unwrap_or_default() };
+        exts.insert(0, helper_extension(&self.cfg.data_dir)?);
+        let mut b = BrowserConfig::builder()
+            .chrome_executable(&exe)
+            .user_data_dir(&udd)
+            .viewport(None)
+            .window_size(w, h)
+            .launch_timeout(Duration::from_secs(60))
+            .request_timeout(Duration::from_secs(60))
+            .disable_default_args()
+            .args([
+                "--disable-background-networking",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-breakpad",
+                "--disable-client-side-phishing-detection",
+                "--disable-default-apps",
+                "--disable-dev-shm-usage",
+                "--disable-hang-monitor",
+                "--disable-ipc-flooding-protection",
+                "--disable-prompt-on-repost",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--password-store=basic",
+                "--use-mock-keychain",
+                "--hide-crash-restore-bubble",
+                "--force-color-profile=srgb",
+                "--enable-unsafe-extension-debugging",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-features=Translate,TranslateUI,MediaRouter,OptimizationHints,DisableLoadExtensionCommandLineSwitch,ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled",
+            ])
+            .extensions([exts.join(",")]);
+        b = if self.cfg.headed { b.with_head() } else { b.new_headless_mode() };
+        if self.cfg.no_sandbox {
+            b = b.no_sandbox();
+        }
+        let conf = b.build().map_err(|e| anyhow!(e))?;
+        tracing::info!("launching Chrome for profile `{key}` ({})", exe.display());
+        let (browser, mut handler) = Browser::launch(conf).await.context("launch Chrome")?;
+        let k2 = key.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                if let Err(e) = ev {
+                    tracing::debug!("chrome[{k2}] handler: {e}");
+                }
+            }
+            tracing::info!("chrome[{k2}] connection closed");
+        });
+        let devtools = browser
+            .websocket_address()
+            .trim_start_matches("ws://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let ua = if self.cfg.headed {
+            None
+        } else {
+            browser.user_agent().await.ok().map(|u| u.replace("HeadlessChrome", "Chrome"))
+        };
+        let inst = Arc::new(Instance { key: key.clone(), browser, ua, devtools, tmp_dir: tmp });
+        self.spawn_target_watch(inst.clone()).await?;
+        self.setup_downloads(&inst, None).await;
+        map.insert(key, inst.clone());
+        if !incognito {
+            self.db.upsert_profile(profile)?;
+        }
+        Ok(inst)
+    }
+
+    /// Adopt popups/new tabs opened by pages we own; drop tabs that died.
+    async fn spawn_target_watch(&self, inst: Arc<Instance>) -> Result<()> {
+        let mut created = inst.browser.event_listener::<EventTargetCreated>().await?;
+        let mut destroyed = inst.browser.event_listener::<EventTargetDestroyed>().await?;
+        let me = self.me.clone();
+        let i2 = inst.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = created.next().await {
+                let Some(m) = me.upgrade() else { break };
+                let info = &ev.target_info;
+                if info.r#type != "page" {
+                    continue;
+                }
+                let Some(opener) = info.opener_id.as_ref() else { continue };
+                let owner = m.tabs.read().get(opener.as_ref()).map(|t| t.session_id.clone());
+                let Some(sid) = owner else { continue };
+                let tid = info.target_id.clone();
+                let i3 = i2.clone();
+                tokio::spawn(async move {
+                    for _ in 0..50 {
+                        if m.tabs.read().contains_key(tid.as_ref()) {
+                            return;
+                        }
+                        if let Ok(p) = i3.browser.get_page(tid.clone()).await {
+                            if let Some(s) = m.session(&sid) {
+                                let _ = m.register_tab(&s, p, true).await;
+                                m.log_system(&s.id, "popup", json!({ "tab": tid.as_ref() }));
+                            }
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+            }
+        });
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = destroyed.next().await {
+                let Some(m) = me.upgrade() else { break };
+                m.forget_tab(ev.target_id.as_ref());
+            }
+        });
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- sessions
+
+    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions.read().get(id).cloned()
+    }
+
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        let s = self.sessions.read();
+        self.order.read().iter().filter_map(|id| s.get(id).cloned()).collect()
+    }
+
+    pub fn tab(&self, id: &str) -> Option<Arc<Tab>> {
+        self.tabs.read().get(id).cloned()
+    }
+
+    pub fn session_of_tab(&self, tab: &str) -> Option<Arc<Session>> {
+        let sid = self.tabs.read().get(tab).map(|t| t.session_id.clone())?;
+        self.session(&sid)
+    }
+
+    pub async fn create_session(
+        &self,
+        profile: Option<String>,
+        incognito: bool,
+        label: Option<String>,
+        id: Option<String>,
+        urls: Vec<String>,
+    ) -> Result<Arc<Session>> {
+        let profile = profile.unwrap_or_else(|| "default".into());
+        validate_profile(&profile)?;
+        let inst = self.instance(&profile, incognito).await?;
+        let context_id = if incognito {
+            let id = inst.browser.create_browser_context(CreateBrowserContextParams::default()).await?;
+            self.setup_downloads(&inst, Some(id.clone())).await;
+            Some(id)
+        } else {
+            None
+        };
+        let id = id.unwrap_or_else(|| format!("s-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let s = Arc::new(Session {
+            id: id.clone(),
+            profile: profile.clone(),
+            incognito,
+            label: label.clone(),
+            context_id,
+            instance: inst.clone(),
+            tabs: Default::default(),
+            current: Default::default(),
+            control: Control::default(),
+        });
+        self.sessions.write().insert(id.clone(), s.clone());
+        self.order.write().push(id.clone());
+        self.db.insert_session(&SessionRow { id: id.clone(), profile, incognito, label })?;
+        *self.current_session.write() = Some(id.clone());
+
+        // Adopt the instance's initial blank tab if nobody owns it, else open fresh tabs.
+        let mut opened = false;
+        if !incognito && urls.len() <= 1 {
+            for p in inst.browser.pages().await.unwrap_or_default() {
+                let tid = p.target_id().as_ref().to_string();
+                if self.tabs.read().contains_key(&tid) {
+                    continue;
+                }
+                if let Some(u) = urls.first() {
+                    p.goto(u.as_str()).await.ok();
+                }
+                self.register_tab(&s, p, true).await?;
+                opened = true;
+                break;
+            }
+        }
+        if !opened {
+            if urls.is_empty() {
+                self.new_tab(&s, "about:blank", false).await?;
+            }
+            for u in &urls {
+                self.new_tab(&s, u, false).await?;
+            }
+        }
+        self.push_state().await;
+        Ok(s)
+    }
+
+    /// The session tools act on: current session, or a fresh `default` one.
+    pub async fn ensure_session(&self) -> Result<Arc<Session>> {
+        let _g = self.create_lock.lock().await;
+        if let Some(id) = self.current_session.read().clone()
+            && let Some(s) = self.session(&id)
+        {
+            return Ok(s);
+        }
+        if let Some(s) = self.sessions().into_iter().next() {
+            *self.current_session.write() = Some(s.id.clone());
+            return Ok(s);
+        }
+        self.create_session(None, false, None, None, vec![]).await
+    }
+
+    pub fn select_session(&self, id: &str) -> Result<Arc<Session>> {
+        let s = self.session(id).ok_or_else(|| anyhow!("no session {id}"))?;
+        *self.current_session.write() = Some(id.into());
+        Ok(s)
+    }
+
+    pub fn current_session_id(&self) -> Option<String> {
+        self.current_session.read().clone()
+    }
+
+    pub async fn close_session(&self, id: &str) -> Result<()> {
+        let s = self.sessions.write().remove(id).ok_or_else(|| anyhow!("no session {id}"))?;
+        self.order.write().retain(|x| x != id);
+        let tabs: Vec<_> = s.tabs.read().clone();
+        for t in tabs {
+            let tab = self.tabs.write().remove(&t);
+            if let Some(tab) = tab {
+                let _ = tab.page.clone().close().await;
+            }
+            self.stop_cast(&t);
+        }
+        if let Some(ctx) = &s.context_id {
+            let _ = s.instance.browser.dispose_browser_context(ctx.clone()).await;
+        }
+        self.db.close_session(id)?;
+        {
+            let mut cur = self.current_session.write();
+            if cur.as_deref() == Some(id) {
+                *cur = self.order.read().last().cloned();
+            }
+        }
+        self.push_state().await;
+        Ok(())
+    }
+
+    /// Re-open persistent sessions from the previous run.
+    pub async fn restore(&self) -> Result<()> {
+        for row in self.db.open_sessions()? {
+            if row.incognito {
+                self.db.close_session(&row.id)?;
+                continue;
+            }
+            let urls = self.db.take_open_tab_urls(&row.id)?;
+            let urls: Vec<String> = urls.into_iter().filter(|u| !u.is_empty()).collect();
+            match self.create_session(Some(row.profile.clone()), false, row.label.clone(), Some(row.id.clone()), urls).await {
+                Ok(_) => tracing::info!("restored session {} (profile {})", row.id, row.profile),
+                Err(e) => tracing::warn!("could not restore session {}: {e:#}", row.id),
+            }
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- tabs
+
+    pub async fn new_tab(&self, s: &Arc<Session>, url: &str, new_window: bool) -> Result<Arc<Tab>> {
+        let mut p = CreateTargetParams::new(url);
+        p.browser_context_id = s.context_id.clone();
+        if new_window {
+            p.new_window = Some(true);
+        }
+        let page = s.instance.browser.new_page(p).await?;
+        self.register_tab(s, page, true).await
+    }
+
+    async fn register_tab(&self, s: &Arc<Session>, page: Page, make_current: bool) -> Result<Arc<Tab>> {
+        let tid: TargetId = page.target_id().clone();
+        let window_id = s
+            .instance
+            .browser
+            .execute(GetWindowForTargetParams::builder().target_id(tid.clone()).build())
+            .await
+            .ok()
+            .map(|r| *r.result.window_id.inner());
+        let id = tid.as_ref().to_string();
+        let log = crate::tablog::TabLog::attach(&page, &id, self.bus.clone()).await;
+        if let Some(ua) = &s.instance.ua {
+            let _ = page.set_user_agent(ua.as_str()).await;
+        }
+        let _ = page
+            .evaluate_on_new_document("Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined });")
+            .await;
+        let tab = Arc::new(Tab { id: id.clone(), session_id: s.id.clone(), page, window_id, log });
+        self.tabs.write().insert(id.clone(), tab.clone());
+        {
+            let mut t = s.tabs.write();
+            if !t.contains(&id) {
+                t.push(id.clone());
+            }
+        }
+        if make_current {
+            *s.current.write() = Some(id.clone());
+        }
+        let url = tab.page.url().await.ok().flatten().unwrap_or_default();
+        self.db.insert_tab(&id, &s.id, window_id, &url)?;
+        self.push_state().await;
+        Ok(tab)
+    }
+
+    fn forget_tab(&self, id: &str) {
+        let Some(t) = self.tabs.write().remove(id) else { return };
+        self.stop_cast(id);
+        let _ = self.db.close_tab(id);
+        if let Some(s) = self.session(&t.session_id) {
+            s.tabs.write().retain(|x| x != id);
+            let mut cur = s.current.write();
+            if cur.as_deref() == Some(id) {
+                *cur = s.tabs.read().last().cloned();
+            }
+        }
+        let me = self.me();
+        tokio::spawn(async move { me.push_state().await });
+    }
+
+    pub async fn close_tab(&self, id: &str) -> Result<()> {
+        let t = self.tab(id).ok_or_else(|| anyhow!("no tab {id}"))?;
+        let _ = t.page.clone().close().await;
+        self.forget_tab(id);
+        Ok(())
+    }
+
+    pub async fn select_tab(&self, id: &str) -> Result<Arc<Tab>> {
+        let t = self.tab(id).ok_or_else(|| anyhow!("no tab {id}"))?;
+        if let Some(s) = self.session(&t.session_id) {
+            *s.current.write() = Some(id.into());
+            *self.current_session.write() = Some(s.id.clone());
+        }
+        let _ = t.page.bring_to_front().await;
+        self.push_state().await;
+        Ok(t)
+    }
+
+    /// Current tab of a session; opens one if the session has none.
+    pub async fn ensure_tab(&self, s: &Arc<Session>) -> Result<Arc<Tab>> {
+        let cur = s.current.read().clone();
+        if let Some(id) = cur
+            && let Some(t) = self.tab(&id)
+        {
+            return Ok(t);
+        }
+        if let Some(id) = s.tabs.read().last().cloned()
+            && let Some(t) = self.tab(&id)
+        {
+            *s.current.write() = Some(id);
+            return Ok(t);
+        }
+        self.new_tab(s, "about:blank", false).await
+    }
+
+    // ---------------------------------------------------------------- state
+
+    pub async fn state(&self) -> Value {
+        let mut infos: HashMap<String, (String, String)> = HashMap::new();
+        let insts: Vec<_> = self.instances.lock().await.values().cloned().collect();
+        for i in insts {
+            if let Ok(r) = i.browser.execute(GetTargetsParams::default()).await {
+                for t in &r.result.target_infos {
+                    infos.insert(t.target_id.as_ref().to_string(), (t.url.clone(), t.title.clone()));
+                }
+            }
+        }
+        let sessions: Vec<Value> = self
+            .sessions()
+            .iter()
+            .map(|s| {
+                let tabs: Vec<Value> = s
+                    .tabs
+                    .read()
+                    .iter()
+                    .filter_map(|id| self.tab(id))
+                    .map(|t| {
+                        let (url, title) = infos.get(&t.id).cloned().unwrap_or_default();
+                        json!({ "id": t.id, "url": url, "title": title, "window": t.window_id })
+                    })
+                    .collect();
+                json!({
+                    "id": s.id, "profile": s.profile, "incognito": s.incognito, "label": s.label,
+                    "human": s.control.is_human(), "current_tab": *s.current.read(), "tabs": tabs,
+                })
+            })
+            .collect();
+        json!({
+            "t": "state",
+            "current_session": self.current_session_id(),
+            "sessions": sessions,
+            "profiles": self.db.profiles().unwrap_or_default(),
+        })
+    }
+
+    pub async fn push_state(&self) {
+        let st = self.state().await;
+        let s = st.to_string();
+        {
+            let mut last = self.last_state.lock();
+            if *last == s {
+                return;
+            }
+            *last = s;
+        }
+        // persist url/title for restore
+        if let Some(arr) = st["sessions"].as_array() {
+            for sess in arr {
+                for t in sess["tabs"].as_array().into_iter().flatten() {
+                    let _ = self.db.update_tab(
+                        t["id"].as_str().unwrap_or(""),
+                        t["url"].as_str().unwrap_or(""),
+                        t["title"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        self.bus.emit(st);
+    }
+
+    /// Background: state refresh + idle release of human control.
+    pub fn spawn_tickers(&self) {
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let Some(m) = me.upgrade() else { break };
+                for s in m.sessions() {
+                    if s.control.is_human() {
+                        m.release_if_idle(&s, false).await;
+                    }
+                }
+                n += 1;
+                if n % 4 == 0 {
+                    m.push_state().await;
+                }
+            }
+        });
+    }
+
+    pub async fn release_if_idle(&self, s: &Arc<Session>, force: bool) {
+        let url = match s.current.read().clone().and_then(|id| self.tab(&id)) {
+            Some(t) => Some(t),
+            None => None,
+        };
+        let url = match url {
+            Some(t) => t.page.url().await.ok().flatten(),
+            None => None,
+        };
+        if let Some((tid, summary)) = s.control.maybe_release(self.cfg.idle_release, force, url) {
+            if let Some(id) = tid {
+                let _ = self.db.takeover_end(id, &summary);
+            }
+            self.log_system(&s.id, "handback", json!({ "summary": summary }));
+            self.bus.emit(json!({ "t": "control", "session": s.id, "who": "agent", "summary": summary }));
+            self.push_state().await;
+        }
+    }
+
+    /// Human input arrived for a tab: flip control instantly.
+    pub fn human_touch(&self, s: &Arc<Session>, t: Touch) {
+        if s.control.touch(t) {
+            if let Ok(id) = self.db.takeover_start(&s.id) {
+                s.control.set_takeover_id(id);
+            }
+            self.log_system(&s.id, "takeover", json!({}));
+            self.bus.emit(json!({ "t": "control", "session": s.id, "who": "human" }));
+            let me = self.me();
+            tokio::spawn(async move { me.push_state().await });
+        }
+    }
+
+    pub fn log_system(&self, session: &str, tool: &str, args: Value) {
+        let actor = if matches!(tool, "takeover" | "handback") { "human" } else { "system" };
+        self.log(session, None, actor, tool, args, "", true, 0, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log(
+        &self,
+        session: &str,
+        tab: Option<&str>,
+        actor: &str,
+        tool: &str,
+        args: Value,
+        summary: &str,
+        ok: bool,
+        ms: i64,
+        point: Option<(f64, f64)>,
+    ) {
+        let mut args = args;
+        if let Some(o) = args.as_object_mut() {
+            o.retain(|_, v| !v.is_null());
+        }
+        let ts = now_ms();
+        let id = self.db.log_action(ts, Some(session), tab, actor, tool, &args, summary, ok, ms).unwrap_or(0);
+        self.bus.emit(json!({
+            "t": "action", "phase": "end", "id": id, "ts": ts, "session": session, "tab": tab,
+            "actor": actor, "tool": tool, "args": args, "summary": summary, "ok": ok, "ms": ms,
+            "point": point.map(|(x, y)| json!({ "x": x, "y": y })),
+        }));
+    }
+
+    // ---------------------------------------------------------------- screencast
+
+    pub async fn watch(&self, tab_id: &str) -> Result<()> {
+        let tab = self.tab(tab_id).ok_or_else(|| anyhow!("no tab {tab_id}"))?;
+        {
+            let mut casts = self.casts.lock();
+            if let Some(c) = casts.get_mut(tab_id) {
+                c.viewers += 1;
+                return Ok(());
+            }
+        }
+        let _ = tab.page.bring_to_front().await;
+        let mut frames = tab.page.event_listener::<EventScreencastFrame>().await?;
+        let params = StartScreencastParams::builder()
+            .format(StartScreencastFormat::Jpeg)
+            .quality(self.cfg.jpeg_quality)
+            .max_width(2000)
+            .max_height(2000)
+            .every_nth_frame(1)
+            .build();
+        tab.page.execute(params).await?;
+        let bus = self.bus.clone();
+        let page = tab.page.clone();
+        let tlog = tab.log.clone();
+        let tid = tab_id.to_string();
+        let task = tokio::spawn(async move {
+            let mut last_edit = Instant::now() - Duration::from_secs(5);
+            let b64 = base64::engine::general_purpose::STANDARD;
+            while let Some(ev) = frames.next().await {
+                let _ = page.execute(ScreencastFrameAckParams::new(ev.session_id)).await;
+                let data: &str = ev.data.as_ref();
+                let Ok(jpeg) = b64.decode(data) else { continue };
+                let m = &ev.metadata;
+                let meta = json!({
+                    "w": m.device_width, "h": m.device_height, "top": m.offset_top,
+                    "scale": m.page_scale_factor, "sx": m.scroll_offset_x, "sy": m.scroll_offset_y,
+                });
+                let _ = bus.frames.send(Frame { tab: tid.clone(), jpeg: Arc::new(jpeg), meta });
+                if last_edit.elapsed() > Duration::from_millis(250) && tlog.dialog().is_none() {
+                    last_edit = Instant::now();
+                    if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_millis(400), page.evaluate(js::EDITABLES)).await
+                        && let Some(v) = r.value()
+                    {
+                        bus.emit(json!({ "t": "editables", "tab": tid, "map": v }));
+                    }
+                }
+            }
+        });
+        self.casts.lock().insert(tab_id.to_string(), Cast { viewers: 1, task });
+        Ok(())
+    }
+
+    pub async fn unwatch(&self, tab_id: &str) {
+        let stop = {
+            let mut casts = self.casts.lock();
+            match casts.get_mut(tab_id) {
+                Some(c) if c.viewers > 1 => {
+                    c.viewers -= 1;
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if stop {
+            self.stop_cast(tab_id);
+            if let Some(t) = self.tab(tab_id) {
+                let _ = t.page.execute(StopScreencastParams::default()).await;
+            }
+        }
+    }
+
+    fn stop_cast(&self, tab_id: &str) {
+        if let Some(c) = self.casts.lock().remove(tab_id) {
+            c.task.abort();
+        }
+    }
+
+    /// Restart a tab's screencast (e.g. after a cross-process navigation stalls it).
+    pub async fn kick_cast(&self, tab_id: &str) {
+        let viewers = self.casts.lock().get(tab_id).map(|c| c.viewers);
+        if let Some(v) = viewers {
+            self.stop_cast(tab_id);
+            if self.watch(tab_id).await.is_ok()
+                && let Some(c) = self.casts.lock().get_mut(tab_id)
+            {
+                c.viewers = v;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- downloads
+
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.cfg.data_dir.join("downloads")
+    }
+
+    async fn setup_downloads(&self, inst: &Arc<Instance>, ctx: Option<BrowserContextId>) {
+        use chromiumoxide::cdp::browser_protocol::browser::{SetDownloadBehaviorBehavior, SetDownloadBehaviorParams};
+        let dir = self.downloads_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut p = SetDownloadBehaviorParams::new(SetDownloadBehaviorBehavior::Allow);
+        p.download_path = Some(dir.to_string_lossy().to_string());
+        p.events_enabled = Some(true);
+        p.browser_context_id = ctx.clone();
+        if let Err(e) = inst.browser.execute(p).await {
+            tracing::warn!("download behavior: {e}");
+        }
+        if ctx.is_some() {
+            return; // listeners are per browser, already attached
+        }
+        use chromiumoxide::cdp::browser_protocol::browser::{EventDownloadProgress, EventDownloadWillBegin};
+        if let Ok(mut s) = inst.browser.event_listener::<EventDownloadWillBegin>().await {
+            let me = self.me.clone();
+            tokio::spawn(async move {
+                while let Some(e) = s.next().await {
+                    let Some(m) = me.upgrade() else { break };
+                    let v = json!({ "guid": e.guid, "url": e.url, "file": e.suggested_filename, "state": "inProgress", "received": 0, "total": 0, "ts": now_ms() });
+                    {
+                        let mut d = m.downloads.lock();
+                        if d.len() > 200 { d.remove(0); }
+                        d.push(v.clone());
+                    }
+                    m.bus.emit(json!({ "t": "download", "d": v }));
+                }
+            });
+        }
+        if let Ok(mut s) = inst.browser.event_listener::<EventDownloadProgress>().await {
+            let me = self.me.clone();
+            tokio::spawn(async move {
+                while let Some(e) = s.next().await {
+                    let Some(m) = me.upgrade() else { break };
+                    let state = e.state.as_ref().to_string();
+                    let mut emit = None;
+                    if let Some(d) = m.downloads.lock().iter_mut().find(|d| d["guid"] == e.guid.as_str()) {
+                        d["received"] = json!(e.received_bytes as i64);
+                        d["total"] = json!(e.total_bytes as i64);
+                        if d["state"] != state.as_str() {
+                            d["state"] = json!(state);
+                            if let Some(fp) = &e.file_path { d["path"] = json!(fp); }
+                            emit = Some(d.clone());
+                        }
+                    }
+                    if let Some(d) = emit { m.bus.emit(json!({ "t": "download", "d": d })); }
+                }
+            });
+        }
+    }
+
+    pub fn downloads(&self) -> Vec<Value> {
+        self.downloads.lock().clone()
+    }
+
+    pub async fn instance_for(&self, s: &Session) -> Arc<Instance> {
+        s.instance.clone()
+    }
+
+    pub async fn restart_profile_if_running(&self, profile: &str) -> Result<()> {
+        if self.instances.lock().await.contains_key(profile) {
+            self.restart_profile(profile).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn any_instance(&self) -> Option<Arc<Instance>> {
+        self.instances.lock().await.values().next().cloned()
+    }
+
+    /// Restart a profile's Chrome so new launch flags (extensions) apply. Sessions are re-opened.
+    pub async fn restart_profile(&self, profile: &str) -> Result<()> {
+        let sess: Vec<_> = self.sessions().into_iter().filter(|s| s.profile == profile && !s.incognito).collect();
+        let mut keep = vec![];
+        for s in &sess {
+            let st = self.state().await;
+            let urls: Vec<String> = st["sessions"].as_array().into_iter().flatten()
+                .filter(|x| x["id"] == s.id.as_str())
+                .flat_map(|x| x["tabs"].as_array().cloned().unwrap_or_default())
+                .filter_map(|t| t["url"].as_str().map(String::from)).collect();
+            keep.push((s.id.clone(), s.label.clone(), urls));
+            // drop session objects without marking them closed in the db
+            self.sessions.write().remove(&s.id);
+            self.order.write().retain(|x| x != &s.id);
+            for t in s.tabs.read().iter() { self.tabs.write().remove(t); self.stop_cast(t); }
+        }
+        if let Some(i) = self.instances.lock().await.remove(profile) {
+            let _ = i.browser.execute(CloseParams::default()).await;
+        }
+        // wait for Chrome to release the profile lock
+        let lock = self.cfg.data_dir.join("profiles").join(profile).join("SingletonLock");
+        for _ in 0..40 {
+            if std::fs::symlink_metadata(&lock).is_err() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for (id, label, urls) in keep {
+            self.create_session(Some(profile.to_string()), false, label, Some(id), urls).await?;
+        }
+        if sess.is_empty() {
+            self.push_state().await;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- profiles
+
+    pub async fn delete_profile(&self, name: &str) -> Result<()> {
+        validate_profile(name)?;
+        if self.sessions().iter().any(|s| s.profile == name && !s.incognito) {
+            bail!("profile `{name}` has open sessions; close them first");
+        }
+        if let Some(i) = self.instances.lock().await.remove(name) {
+            let _ = i.browser.execute(CloseParams::default()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let dir = self.cfg.data_dir.join("profiles").join(name);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        self.db.delete_profile(name)?;
+        self.push_state().await;
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        let insts: Vec<_> = self.instances.lock().await.drain().map(|(_, v)| v).collect();
+        for i in insts {
+            let _ = tokio::time::timeout(Duration::from_secs(5), i.browser.execute(CloseParams::default())).await;
+            if let Some(d) = &i.tmp_dir {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = std::fs::remove_dir_all(d);
+            }
+            tracing::info!("closed Chrome `{}`", i.key);
+        }
+    }
+}
+
+pub fn validate_profile(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("profile name must be 1-64 chars of [A-Za-z0-9_-]");
+    }
+    if name.starts_with("__") {
+        bail!("profile names starting with __ are reserved");
+    }
+    Ok(())
+}
+
+/// A previous run that was killed hard leaves Chrome's SingletonLock (and sometimes an orphaned
+/// Chrome) behind. Remove the lock if its owner is gone; kill the orphan if it is ours.
+fn clear_stale_lock(udd: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        let lock = udd.join("SingletonLock");
+        let Ok(target) = std::fs::read_link(&lock) else { return };
+        let t = target.to_string_lossy().to_string();
+        let pid: Option<i32> = t.rsplit('-').next().and_then(|p| p.parse().ok());
+        if let Some(pid) = pid {
+            // `ps` works on Linux and macOS
+            let cmd = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            if cmd.contains(&*udd.to_string_lossy()) {
+                tracing::warn!("killing orphaned Chrome (pid {pid}) holding {}", udd.display());
+                let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            // otherwise the owner is gone (or the pid was reused): the lock is stale
+        }
+        for f in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(udd.join(f));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(udd.join("lockfile"));
+    }
+}
+
+/// Tiny built-in no-op extension: keeps Chrome's extension system on (so chrome://extensions,
+/// developer mode and user extensions work) without relying on --disable-extensions defaults.
+fn helper_extension(data_dir: &std::path::Path) -> Result<String> {
+    let dir = data_dir.join("extensions").join("_browser_use_helper");
+    let man = dir.join("manifest.json");
+    if !man.exists() {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&man, r#"{"manifest_version":3,"name":"browser-use helper","version":"1.0","description":"Keeps the extension system enabled for browser-use-mcp."}"#)?;
+    }
+    Ok(dir.to_string_lossy().to_string())
+}

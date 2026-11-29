@@ -1,0 +1,137 @@
+# browser-use-mcp
+
+A **browser-use MCP server in one Rust binary**, with **Chrome built in**, a **live mirror** where you
+watch every agent action, and **seamless takeover**: touch the mirror and you're driving, stop and the
+agent resumes. Works on a phone (tap = mouse, field tap opens your phone keyboard, no extra input form).
+
+- 🧠 **56 MCP tools**: navigation, snapshot refs, click/type/drag/fill_form/upload, dialogs, console, network,
+  cookies & storage, emulation, PDF, traces, **raw CDP**, **extensions**, sessions/tabs/windows
+- 🌐 **Built-in Chrome**: release binaries embed Chrome for Testing (Chromium on Linux arm64); nothing to install
+- 👀 **Mirror**: live screencast + timeline + agent cursor; full **Chrome DevTools** for any tab
+- 🧑 **Seamless takeover**: any tap, click, scroll or keypress in the mirror takes control instantly;
+  agent calls wait; control returns after 4 s idle and the agent is told what you changed
+- 📱 **Mobile-first**: tap/double-tap/long-press/drag/swipe/pinch; phone keyboard opens on the real field
+- 🗂 **Profiles & sessions**: persistent profiles (logins survive restarts), incognito sessions, multi-tab, windows — all in SQLite
+- 🧩 **Extensions**: install from Chrome Web Store / CRX / ZIP / folder, enable, disable, remove, open popup/options, chrome.storage
+- ☁️ **Local or remote**: stdio for Claude Desktop/Code, Streamable HTTP for VPS/cloud, **built-in Cloudflare tunnel**
+- 🖥 **TUI dashboard** when run in a terminal (status, endpoints, QR code, sessions, live activity, logs)
+
+## Install
+
+Download from [Releases](https://github.com/goldfanatictrader/browser-use/releases):
+
+| | full (Chrome + cloudflared built in) | lite (downloads Chrome on first run) |
+|---|---|---|
+| Linux x64 / arm64 | `…-x86_64-unknown-linux-gnu.tar.gz` / `…-aarch64-unknown-linux-gnu.tar.gz` | `…-lite.tar.gz` |
+| macOS Intel / Apple Silicon | `…-x86_64-apple-darwin.tar.gz` / `…-aarch64-apple-darwin.tar.gz` | `…-lite.tar.gz` |
+| Windows x64 / ARM64 | `…-x86_64-pc-windows-msvc.zip` / `…-aarch64-pc-windows-msvc.zip` | `…-lite.zip` |
+
+macOS: `xattr -d com.apple.quarantine browser-use-mcp` after downloading.
+Linux servers need Chrome's shared libraries (`libnss3 libgbm1 libgtk-3-0 …`, see `Dockerfile`).
+
+## Run
+
+### Local — Claude Desktop / Claude Code (stdio)
+
+```json
+{
+  "mcpServers": {
+    "browser": { "command": "/path/to/browser-use-mcp" }
+  }
+}
+```
+
+```bash
+claude mcp add browser /path/to/browser-use-mcp
+```
+
+The mirror runs at **http://127.0.0.1:7878** (the agent can also call `mirror_url`).
+
+### Local — from a terminal (TUI)
+
+```bash
+browser-use-mcp            # TUI + MCP over HTTP at http://127.0.0.1:7878/mcp + mirror
+```
+
+Keys: `o` open mirror · `c` copy MCP URL · `m` copy mirror URL · `r` QR · `n` new session · `i` incognito · `h` hand back · `q` quit.
+
+### Remote — VPS / cloud
+
+```bash
+browser-use-mcp --http 0.0.0.0:7878 --token "$(openssl rand -hex 16)" --public-url https://browser.example.com
+```
+
+- MCP: `https://browser.example.com/mcp` with `Authorization: Bearer <token>` (or `…/mcp?token=<token>`)
+- Mirror: `https://browser.example.com/?token=<token>` (sets a cookie, then the link is clean)
+
+Docker: `docker build -t browser-use-mcp . && docker run -p 7878:7878 -v bum:/data -e BUM_TOKEN=secret browser-use-mcp`
+
+### Anywhere — built-in Cloudflare tunnel
+
+```bash
+browser-use-mcp --tunnel                       # quick tunnel → https://<random>.trycloudflare.com
+browser-use-mcp --tunnel-token <TOKEN>         # named tunnel on your domain (Zero Trust → Tunnels)
+```
+
+A token is generated automatically whenever the server is reachable from outside.
+
+## The mirror
+
+| Gesture (phone) | In Chrome |
+|---|---|
+| tap | left click |
+| double-tap | double click |
+| long-press | right click |
+| long-press, then drag | mouse drag (select text, sliders, drag & drop) |
+| swipe | scroll (with momentum) |
+| pinch | zoom the mirror only |
+| tap a text field | **your phone keyboard opens**; typing, autocorrect, backspace go straight to the page |
+
+Desktop: mouse, wheel and physical keyboard are forwarded 1:1 (paste works). Top bar: session ▾, tab ▾,
+address bar, **Agent / You** pill (tap “You” to hand back now), activity (☰), menu (⋯): follow agent's tab,
+new/close tab, new/incognito/close session, **DevTools**, **Extensions**.
+JavaScript dialogs (alert/confirm/prompt) appear in the mirror and can be answered by you or the agent.
+
+## Tools
+
+| Area | Tools |
+|---|---|
+| Sessions & profiles | `session_create` `session_list` `session_select` `session_close` `profile_list` `profile_delete` |
+| Tabs & windows | `tab_new` (`new_window`) `tab_list` `tab_select` `tab_close` |
+| Navigation | `navigate` `back` `forward` `reload` `wait_for` (selector / text / url / network idle / time) |
+| Reading | `snapshot` `read_text` `get_html` `screenshot` (page / full page / element) `pdf` |
+| Interaction | `click` `hover` `drag` `type` `fill_form` `press` (combos, down/up, repeat) `scroll` `select_option` `upload_file` `handle_dialog` |
+| Debugging | `console_messages` `network_requests` `network_request_detail` `evaluate` |
+| Storage | `cookies_get` `cookies_set` `cookies_clear` `web_storage` `list_downloads` |
+| Emulation & network | `emulate` (device, viewport, DPR, UA, geo, timezone, locale, dark mode, offline/3G, CPU) `set_extra_headers` `block_urls` |
+| Developer mode | `cdp` (any DevTools Protocol method, page or browser) `dom_query` `computed_style` `performance_metrics` `trace_start` `trace_stop` |
+| Extensions | `extension_install` `extension_list` `extension_remove` `extension_set_enabled` `extension_open` `extension_storage` |
+| Meta | `mirror_url` `human_status` |
+
+Elements are addressed by `ref` numbers from `snapshot`, by CSS `selector`, or by `x`/`y`. All interaction
+uses real mouse/keyboard events (visible in the mirror).
+
+## Options
+
+| Flag / env | Default | |
+|---|---|---|
+| `--http` / `BUM_HTTP` | – | Serve MCP over Streamable HTTP at `ADDR/mcp` |
+| `--mirror` / `BUM_MIRROR` | `127.0.0.1:7878` | Mirror address (stdio mode) |
+| `--token` / `BUM_TOKEN` | auto when public | Bearer token for `/mcp` and the mirror |
+| `--public-url` / `BUM_PUBLIC_URL` | – | Base URL shown in links |
+| `--tunnel`, `--tunnel-token` | off | Built-in Cloudflare tunnel |
+| `--data-dir` / `BUM_DATA_DIR` | OS data dir | Profiles, Chrome, SQLite, downloads |
+| `--headed` | off | Show a real Chrome window |
+| `--window` | `1280x800` | Viewport |
+| `--idle-release` | `4` | Seconds of human inactivity before the agent resumes |
+| `--jpeg-quality` | `70` | Mirror quality |
+| `--stdio`, `--no-tui`, `--no-restore`, `--install-chrome`, `--no-sandbox` | | |
+
+## Build from source
+
+```bash
+cargo build --release                         # lite
+BUM_CHROME_ZIP=chrome.zip BUM_CLOUDFLARED_BIN=cloudflared cargo build --release   # full
+```
+
+See [`docs/spec.md`](docs/spec.md) for the architecture and [`docs/ux.md`](docs/ux.md) for the mirror UX.
