@@ -152,7 +152,7 @@ impl Manager {
             (self.cfg.data_dir.join("profiles").join(profile), None)
         };
         std::fs::create_dir_all(&udd)?;
-        clear_stale_lock(&udd);
+        clear_stale_lock(&udd)?;
         let (w, h) = self.cfg.window;
         // Our own flag set (chromiumoxide's defaults add --enable-automation and --disable-extensions).
         let mut exts = if incognito { vec![] } else { self.db.extensions(profile).unwrap_or_default() };
@@ -915,11 +915,11 @@ pub fn validate_profile(name: &str) -> Result<()> {
 
 /// A previous run that was killed hard leaves Chrome's SingletonLock (and sometimes an orphaned
 /// Chrome) behind. Remove the lock if its owner is gone; kill the orphan if it is ours.
-fn clear_stale_lock(udd: &std::path::Path) {
+fn clear_stale_lock(udd: &std::path::Path) -> Result<()> {
     #[cfg(unix)]
     {
         let lock = udd.join("SingletonLock");
-        let Ok(target) = std::fs::read_link(&lock) else { return };
+        let Ok(target) = std::fs::read_link(&lock) else { return Ok(()) };
         let t = target.to_string_lossy().to_string();
         let pid: Option<i32> = t.rsplit('-').next().and_then(|p| p.parse().ok());
         if let Some(pid) = pid {
@@ -930,6 +930,26 @@ fn clear_stale_lock(udd: &std::path::Path) {
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default();
             if cmd.contains(&*udd.to_string_lossy()) {
+                let ppid: i32 = std::process::Command::new("ps")
+                    .args(["-p", &pid.to_string(), "-o", "ppid="])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                    .unwrap_or(1);
+                let parent = std::process::Command::new("ps")
+                    .args(["-p", &ppid.to_string(), "-o", "command="])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                if ppid > 1 && parent.contains("browser-use-mcp") {
+                    // a live server owns this profile: leave it alone
+                    return Err(anyhow!(
+                        "profile `{}` is in use by another running browser-use-mcp (pid {ppid}). \
+                         Use session_create with another profile or incognito:true, or point this agent at the \
+                         running server's /mcp URL instead of starting a second one",
+                        udd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                    ));
+                }
                 tracing::warn!("killing orphaned Chrome (pid {pid}) holding {}", udd.display());
                 let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
                 std::thread::sleep(Duration::from_millis(400));
@@ -944,6 +964,7 @@ fn clear_stale_lock(udd: &std::path::Path) {
     {
         let _ = std::fs::remove_file(udd.join("lockfile"));
     }
+    Ok(())
 }
 
 /// Tiny built-in no-op extension: keeps Chrome's extension system on (so chrome://extensions,

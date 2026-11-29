@@ -64,31 +64,82 @@ Expand-Archive bum.zip -DestinationPath "$env:LOCALAPPDATA\browser-use-mcp" -For
 
 Linux servers need Chrome's shared libraries (`libnss3 libgbm1 libgtk-3-0 …`; full list in the `Dockerfile`).
 
-## Run
+## Connect to your agent
 
-### Local — Claude Desktop / Claude Code (stdio)
+The binary configures agents for you (v0.2.0+):
+
+```bash
+browser-use-mcp agents                 # list supported agents (✓ = installed on this machine)
+browser-use-mcp install claude-code    # write the config for one agent (a .bak of the old file is kept)
+browser-use-mcp install all            # every agent found on this machine
+browser-use-mcp config cursor          # only print the config, change nothing
+```
+
+Two ways to connect:
+
+- **Local (stdio)** — the agent starts `browser-use-mcp` itself. Nothing else to run. This is the default of `install`.
+- **To a running server** — the agent connects over HTTP to a server you started (TUI, VPS, Docker or tunnel).
+  Add `--url https://HOST/mcp --token TOKEN` (both shown in the TUI and in the startup banner).
+  Use this when several agents should share **one** browser and mirror, and for ChatGPT / claude.ai, which only connect to remote servers.
+
+| Agent | Command | Mode | What it writes |
+|---|---|---|---|
+| Claude Code | `install claude-code` | local or remote | `claude mcp add --scope user browser …` |
+| Claude Desktop | `install claude-desktop` | local | `claude_desktop_config.json` → `mcpServers` |
+| claude.ai / Claude mobile | `config claude-web --url … --token …` | remote | steps: Settings → Connectors → Add custom connector |
+| ChatGPT | `config chatgpt --url … --token …` | remote | steps: Settings → Apps → Advanced → Developer mode → Create app |
+| Codex CLI / IDE / ChatGPT desktop | `install codex` | local or remote | `~/.codex/config.toml` → `[mcp_servers.browser]` |
+| Cursor | `install cursor` | local or remote | `~/.cursor/mcp.json` |
+| Windsurf | `install windsurf` | local or remote | `~/.codeium/windsurf/mcp_config.json` |
+| VS Code (Copilot agent) | `install vscode` | local or remote | user `mcp.json` → `servers` |
+| Cline | `install cline` | local or remote | `cline_mcp_settings.json` |
+| Gemini CLI | `install gemini` | local or remote | `~/.gemini/settings.json` |
+| Zed | `install zed` | local or remote | `settings.json` → `context_servers` |
+
+Restart (or reload) the agent afterwards. Files with comments (JSONC) are never rewritten; the snippet is printed instead.
+
+### ChatGPT and claude.ai (remote only)
+
+Both need a public HTTPS URL, so start the server with the built-in tunnel (or on a VPS):
+
+```bash
+browser-use-mcp --tunnel           # TUI shows: MCP https://<random>.trycloudflare.com/mcp?token=…
+```
+
+- **ChatGPT**: Settings → Apps (Connectors) → Advanced settings → **Developer mode** on → **Create app** →
+  paste the MCP URL **including `?token=…`**, Authentication: *No authentication*. In a chat: **+ → Developer mode** → enable it.
+  Developer mode depends on your ChatGPT plan and workspace settings.
+- **claude.ai**: Settings → **Connectors** → **Add custom connector** → paste the same URL. Enable it from the **+** menu in a chat;
+  it then also works in the Claude mobile and desktop apps.
+
+Quick-tunnel URLs change on every start; use `--tunnel-token` (named tunnel on your domain) or a VPS for a permanent URL.
+
+### Manual config (any MCP client)
+
+Local stdio:
 
 ```json
-{
-  "mcpServers": {
-    "browser": { "command": "/path/to/browser-use-mcp" }
-  }
-}
+{ "mcpServers": { "browser": { "command": "/path/to/browser-use-mcp" } } }
 ```
 
-```bash
-claude mcp add browser /path/to/browser-use-mcp
+Remote (Streamable HTTP):
+
+```json
+{ "mcpServers": { "browser": { "url": "https://HOST/mcp", "headers": { "Authorization": "Bearer TOKEN" } } } }
 ```
 
-The mirror runs at **http://127.0.0.1:7878** (the agent can also call `mirror_url`).
+Clients without header support can use `https://HOST/mcp?token=TOKEN`.
 
-### Local — from a terminal (TUI)
+## Run the server yourself
+
+### From a terminal (TUI)
 
 ```bash
-browser-use-mcp            # TUI + MCP over HTTP at http://127.0.0.1:7878/mcp + mirror
+browser-use-mcp            # TUI + MCP at http://127.0.0.1:7878/mcp + mirror
 ```
 
 Keys: `o` open mirror · `c` copy MCP URL · `m` copy mirror URL · `r` QR · `n` new session · `i` incognito · `h` hand back · `q` quit.
+Point agents at it with `browser-use-mcp install <agent> --url http://127.0.0.1:7878/mcp`.
 
 ### Remote — VPS / cloud
 
@@ -108,7 +159,8 @@ browser-use-mcp --tunnel                       # quick tunnel → https://<rando
 browser-use-mcp --tunnel-token <TOKEN>         # named tunnel on your domain (Zero Trust → Tunnels)
 ```
 
-A token is generated automatically whenever the server is reachable from outside.
+A token is generated automatically whenever the server is reachable from outside. When an agent starts the
+server over stdio, the mirror is at **http://127.0.0.1:7878** (the agent can also call `mirror_url`).
 
 ## The mirror
 

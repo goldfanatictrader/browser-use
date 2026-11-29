@@ -14,6 +14,7 @@ mod extensions;
 mod emulate;
 mod traces;
 mod tui;
+mod setup;
 
 use anyhow::{Context, Result};
 use axum::{
@@ -31,9 +32,39 @@ use rmcp::{
 };
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
+#[derive(clap::Subcommand, Debug)]
+enum Cmd {
+    /// Add this server to an agent's MCP config (Claude, ChatGPT, Codex, Cursor, VS Code, …)
+    Install(SetupArgs),
+    /// Print the MCP config for an agent without changing anything
+    Config(SetupArgs),
+    /// List supported agents and which ones are installed here
+    Agents,
+}
+
+#[derive(clap::Args, Debug)]
+struct SetupArgs {
+    /// claude-code, claude-desktop, claude-web, chatgpt, codex, cursor, windsurf, vscode, cline, gemini, zed — or `all`
+    agent: Option<String>,
+    /// Connect to a running server instead of launching one: https://HOST/mcp (or http://127.0.0.1:7878/mcp)
+    #[arg(long)]
+    url: Option<String>,
+    /// Token of that server (Bearer header, or ?token= for ChatGPT/claude.ai)
+    #[arg(long = "token")]
+    token: Option<String>,
+    /// Server name shown in the agent
+    #[arg(long, default_value = "browser")]
+    name: String,
+    /// Extra flags for locally launched servers, after `--` (e.g. -- --headed)
+    #[arg(last = true)]
+    server_args: Vec<String>,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "browser-use-mcp", version, about = "Browser-use MCP server with built-in Chrome, live mirror and seamless human takeover")]
 struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
     /// Remote mode: serve MCP over Streamable HTTP at <ADDR>/mcp (mirror on the same port). Example: 0.0.0.0:7878
     #[arg(long, env = "BUM_HTTP")]
     http: Option<String>,
@@ -174,6 +205,43 @@ async fn mcp_auth(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, S
     }
 }
 
+fn run_setup(cmd: Cmd) -> Result<()> {
+    let a = match cmd {
+        Cmd::Agents => {
+            print!("{}", setup::list());
+            return Ok(());
+        }
+        Cmd::Install(a) | Cmd::Config(a) if a.agent.is_none() => {
+            print!("{}", setup::list());
+            return Ok(());
+        }
+        Cmd::Install(a) => (true, a),
+        Cmd::Config(a) => (false, a),
+    };
+    let (write, a) = a;
+    let exe = chrome::canon(&std::env::current_exe()?).unwrap_or(std::env::current_exe()?).to_string_lossy().to_string();
+    let t = setup::Target { name: a.name, url: a.url, token: a.token, exe, args: a.server_args };
+    let agent = a.agent.unwrap();
+    let agents: Vec<&str> = if agent == "all" {
+        setup::CLIENTS.iter().map(|(k, _)| *k).filter(|k| !matches!(*k, "chatgpt" | "claude-web") && setup::detected(k)).collect()
+    } else if setup::CLIENTS.iter().any(|(k, _)| *k == agent) {
+        vec![agent.as_str()]
+    } else {
+        anyhow::bail!("unknown agent `{agent}`\n\n{}", setup::list());
+    };
+    if agents.is_empty() {
+        println!("No supported agents found on this machine.\n\n{}", setup::list());
+    }
+    for ag in agents {
+        let r = if write { setup::install(ag, &t) } else { setup::snippet(ag, &t) };
+        match r {
+            Ok(s) => println!("{s}\n"),
+            Err(e) => eprintln!("✗ {ag}: {e:#}\n"),
+        }
+    }
+    Ok(())
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -203,6 +271,9 @@ async fn main() -> Result<()> {
     use std::io::IsTerminal;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cli = Cli::parse();
+    if let Some(cmd) = cli.cmd.take() {
+        return run_setup(cmd);
+    }
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     // Started by hand in a terminal → there is no MCP client on stdio: serve MCP over local HTTP instead.
     if interactive && cli.http.is_none() && !cli.stdio && !cli.install_chrome {
