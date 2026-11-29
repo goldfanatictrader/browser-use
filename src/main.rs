@@ -15,6 +15,8 @@ mod emulate;
 mod traces;
 mod tui;
 mod setup;
+mod server_api;
+mod update;
 
 use anyhow::{Context, Result};
 use axum::{
@@ -40,6 +42,15 @@ enum Cmd {
     Config(SetupArgs),
     /// List supported agents and which ones are installed here
     Agents,
+    /// Update this binary to the latest GitHub release (same OS/CPU and full/lite variant)
+    Update {
+        /// Only check whether a newer version exists
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already up to date
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -90,14 +101,14 @@ struct Cli {
     #[arg(long, env = "BUM_NO_SANDBOX")]
     no_sandbox: bool,
     /// Browser viewport, WIDTHxHEIGHT.
-    #[arg(long, env = "BUM_WINDOW", default_value = "1280x800")]
-    window: String,
+    #[arg(long, env = "BUM_WINDOW")]
+    window: Option<String>,
     /// Seconds of human inactivity before control returns to the agent.
-    #[arg(long, env = "BUM_IDLE_RELEASE", default_value_t = 4.0)]
-    idle_release: f64,
+    #[arg(long, env = "BUM_IDLE_RELEASE")]
+    idle_release: Option<f64>,
     /// Screencast JPEG quality (1-100).
-    #[arg(long, env = "BUM_JPEG_QUALITY", default_value_t = 70)]
-    jpeg_quality: i64,
+    #[arg(long, env = "BUM_JPEG_QUALITY")]
+    jpeg_quality: Option<i64>,
     /// Expose mirror + /mcp through a built-in Cloudflare quick tunnel (https://*.trycloudflare.com).
     #[arg(long, env = "BUM_TUNNEL")]
     tunnel: bool,
@@ -118,15 +129,51 @@ struct Cli {
     install_chrome: bool,
 }
 
-pub struct Config {
-    pub data_dir: PathBuf,
+/// Runtime-changeable server settings (every CLI option is also an MCP tool).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Settings {
     pub chrome: Option<PathBuf>,
     pub headed: bool,
     pub no_sandbox: bool,
     pub window: (u32, u32),
-    pub idle_release: Duration,
+    pub idle_release_s: f64,
     pub jpeg_quality: i64,
     pub token: Option<String>,
+    pub public_url: Option<String>,
+    pub restore: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { chrome: None, headed: false, no_sandbox: false, window: (1280, 800), idle_release_s: 4.0, jpeg_quality: 70, token: None, public_url: None, restore: true }
+    }
+}
+
+pub struct Config {
+    pub data_dir: PathBuf,
+    s: parking_lot::RwLock<Settings>,
+}
+impl Config {
+    pub fn settings(&self) -> Settings {
+        self.s.read().clone()
+    }
+    pub fn update(&self, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.s.write());
+    }
+    /// Save to <data_dir>/settings.json (loaded on next start; CLI flags still win).
+    pub fn persist(&self) -> Result<()> {
+        let mut s = self.settings();
+        s.token = None; // never written to disk unless the user passes --token again
+        std::fs::write(self.data_dir.join("settings.json"), serde_json::to_vec_pretty(&s)?)?;
+        Ok(())
+    }
+    pub fn chrome(&self) -> Option<PathBuf> { self.s.read().chrome.clone() }
+    pub fn headed(&self) -> bool { self.s.read().headed }
+    pub fn no_sandbox(&self) -> bool { self.s.read().no_sandbox }
+    pub fn window(&self) -> (u32, u32) { self.s.read().window }
+    pub fn idle_release(&self) -> Duration { Duration::from_secs_f64(self.s.read().idle_release_s.max(0.5)) }
+    pub fn jpeg_quality(&self) -> i64 { self.s.read().jpeg_quality.clamp(1, 100) }
+    pub fn token(&self) -> Option<String> { self.s.read().token.clone() }
 }
 
 pub struct App {
@@ -135,6 +182,14 @@ pub struct App {
     pub mgr: Arc<manager::Manager>,
     pub traces: traces::Traces,
     mirror_base: parking_lot::RwLock<String>,
+    /// local base (http://127.0.0.1:PORT) — what the mirror falls back to when no public URL is set
+    pub local_base: String,
+    pub port: u16,
+    pub mode: String,
+    pub started: std::time::Instant,
+    pub router: std::sync::OnceLock<axum::Router>,
+    pub listeners: parking_lot::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    pub tunnel: parking_lot::Mutex<Option<tunnel::Tunnel>>,
 }
 
 impl App {
@@ -145,7 +200,7 @@ impl App {
         *self.mirror_base.write() = url.trim_end_matches('/').to_string();
     }
     pub fn file_url(&self, name: &str) -> String {
-        match &self.cfg.token {
+        match &self.cfg.token() {
             Some(t) => format!("{}/files/{name}?token={t}", self.base()),
             None => format!("{}/files/{name}", self.base()),
         }
@@ -160,13 +215,13 @@ impl App {
         }
     }
     pub fn mcp_url(&self) -> String {
-        match &self.cfg.token {
+        match &self.cfg.token() {
             Some(t) => format!("{}/mcp?token={t}", self.base()),
             None => format!("{}/mcp", self.base()),
         }
     }
     pub fn mirror_url(&self) -> String {
-        match &self.cfg.token {
+        match &self.cfg.token() {
             Some(t) => format!("{}/?token={t}", self.base()),
             None => format!("{}/", self.base()),
         }
@@ -184,13 +239,13 @@ fn running_as_root() -> bool {
 }
 
 /// Best-effort LAN address (no packet is sent) so phones on the same Wi-Fi can open the mirror.
-fn lan_ip() -> Option<String> {
+pub fn lan_ip() -> Option<String> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("8.8.8.8:80").ok()?;
     Some(s.local_addr().ok()?.ip().to_string())
 }
 
-fn random_token() -> String {
+pub fn random_token() -> String {
     use rand::Rng;
     const A: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     let mut r = rand::rng();
@@ -217,6 +272,7 @@ fn run_setup(cmd: Cmd) -> Result<()> {
         }
         Cmd::Install(a) => (true, a),
         Cmd::Config(a) => (false, a),
+        Cmd::Update { .. } => unreachable!(),
     };
     let (write, a) = a;
     let exe = chrome::canon(&std::env::current_exe()?).unwrap_or(std::env::current_exe()?).to_string_lossy().to_string();
@@ -271,6 +327,16 @@ async fn main() -> Result<()> {
     use std::io::IsTerminal;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cli = Cli::parse();
+    update::cleanup_old();
+    if let Some(Cmd::Update { check, force }) = &cli.cmd {
+        if *check {
+            let c = update::check().await?;
+            println!("current {} · latest {} · {}", c.current, c.latest, if c.available { format!("update available ({})", c.asset) } else { "up to date".into() });
+        } else {
+            println!("{}", update::update(*force).await?);
+        }
+        return Ok(());
+    }
     if let Some(cmd) = cli.cmd.take() {
         return run_setup(cmd);
     }
@@ -299,27 +365,33 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let (w, h) = cli
-        .window
-        .split_once('x')
-        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
-        .context("--window must look like 1280x800")?;
+    // settings: saved settings.json, then CLI flags on top
+    let mut st: Settings = std::fs::read(data_dir.join("settings.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if let Some(wh) = &cli.window {
+        st.window = wh
+            .split_once('x')
+            .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            .context("--window must look like 1280x800")?;
+    }
+    if let Some(v) = cli.idle_release { st.idle_release_s = v; }
+    if let Some(v) = cli.jpeg_quality { st.jpeg_quality = v; }
+    if cli.chrome.is_some() { st.chrome = cli.chrome.clone(); }
+    if cli.headed { st.headed = true; }
+    if cli.no_sandbox || running_as_root() { st.no_sandbox = true; }
+    if cli.no_restore { st.restore = false; }
+    if cli.public_url.is_some() { st.public_url = cli.public_url.clone(); }
     let public = (cli.http.is_some() && !local_http) || cli.tunnel || cli.tunnel_token.is_some();
-    let token = match &cli.token {
+    st.token = match &cli.token {
         Some(t) => Some(t.clone()),
         None if public => Some(random_token()),
         None => None,
     };
-    let cfg = Arc::new(Config {
-        data_dir: data_dir.clone(),
-        chrome: cli.chrome.clone(),
-        headed: cli.headed,
-        no_sandbox: cli.no_sandbox || running_as_root(),
-        window: (w, h),
-        idle_release: Duration::from_secs_f64(cli.idle_release.max(0.5)),
-        jpeg_quality: cli.jpeg_quality.clamp(1, 100),
-        token: token.clone(),
-    });
+    let token = st.token.clone();
+    let restore = st.restore;
+    let cfg = Arc::new(Config { data_dir: data_dir.clone(), s: parking_lot::RwLock::new(st) });
     let db = db::Db::open(&data_dir.join("state.db"))?;
     let mgr = manager::Manager::new(cfg.clone(), db.clone(), manager::Bus::new());
     mgr.spawn_tickers();
@@ -331,10 +403,25 @@ async fn main() -> Result<()> {
     };
     let local = listener.local_addr()?;
     let host = if local.ip().is_unspecified() { lan_ip().unwrap_or_else(|| "127.0.0.1".into()) } else { local.ip().to_string() };
-    let mirror_base = cli.public_url.clone().map(|u| u.trim_end_matches('/').to_string()).unwrap_or(format!("http://{host}:{}", local.port()));
-    let app = Arc::new(App { cfg: cfg.clone(), db, mgr: mgr.clone(), traces: Default::default(), mirror_base: parking_lot::RwLock::new(mirror_base) });
+    let mirror_base = cfg.settings().public_url.map(|u| u.trim_end_matches('/').to_string()).unwrap_or(format!("http://{host}:{}", local.port()));
+    let local_base = format!("http://{host}:{}", local.port());
+    let mode = if cli.http.is_some() { if local_http { "local HTTP" } else { "remote HTTP" } } else { "stdio" }.to_string();
+    let app = Arc::new(App {
+        cfg: cfg.clone(),
+        db,
+        mgr: mgr.clone(),
+        traces: Default::default(),
+        mirror_base: parking_lot::RwLock::new(mirror_base),
+        local_base,
+        port: local.port(),
+        mode,
+        started: std::time::Instant::now(),
+        router: Default::default(),
+        listeners: Default::default(),
+        tunnel: Default::default(),
+    });
 
-    if !cli.no_restore {
+    if restore {
         let m = mgr.clone();
         tokio::spawn(async move {
             if let Err(e) = m.restore().await {
@@ -345,7 +432,8 @@ async fn main() -> Result<()> {
 
     let mut router = mirror::router(app.clone()).merge(devtools::router(app.clone()));
     let tunneled = cli.tunnel || cli.tunnel_token.is_some();
-    if cli.http.is_some() || tunneled {
+    {
+        // /mcp is always served on the mirror port (stdio mode too), so a tunnel or listener can expose it later
         let a2 = app.clone();
         let svc = StreamableHttpService::new(
             move || Ok(mcp::BrowserMcp::new(a2.clone())),
@@ -357,6 +445,7 @@ async fn main() -> Result<()> {
             .layer(axum::middleware::from_fn_with_state(app.clone(), mcp_auth));
         router = router.merge(mcp_router);
     }
+    let _ = app.router.set(router.clone());
 
     if !tui {
     eprintln!("────────────────────────────────────────────────────────");
@@ -374,7 +463,8 @@ async fn main() -> Result<()> {
     }
 
     if tunneled {
-        tunnel::start(app.clone(), local.port(), cli.tunnel_token.clone(), !tui).await?;
+        let t = tunnel::start(app.clone(), local.port(), cli.tunnel_token.clone(), !tui).await?;
+        *app.tunnel.lock() = Some(t);
     }
 
     let server = axum::serve(listener, router.into_make_service());

@@ -35,7 +35,21 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 pub fn authorized(app: &App, headers: &HeaderMap, q: &HashMap<String, String>) -> bool {
-    let Some(tok) = app.cfg.token.as_deref() else { return true };
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let h = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    let loopback_host = matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "");
+    // Requests relayed by the Cloudflare tunnel always carry cf-* headers, even though they arrive from 127.0.0.1.
+    let via_proxy = headers.keys().any(|k| k.as_str().starts_with("cf-") || k == "x-forwarded-for");
+    let local = loopback_host && !via_proxy;
+
+    let tok = app.cfg.token();
+    let Some(tok) = tok.as_deref() else {
+        // no token: local only (+ LAN IP literals), which also blocks DNS-rebinding from web pages
+        return local || h.starts_with("192.168.") || h.starts_with("10.");
+    };
+    if local {
+        return true; // this machine (the agent's own MCP client, a local mirror tab)
+    }
     if q.get("token").map(|t| t == tok).unwrap_or(false) {
         return true;
     }
@@ -56,7 +70,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<
         return (StatusCode::UNAUTHORIZED, Html("<h3>Unauthorized — open the mirror link that includes <code>?token=</code></h3>"))
             .into_response();
     }
-    if let (Some(tok), Some(_)) = (app.cfg.token.as_deref(), q.get("token")) {
+    if let (Some(tok), Some(_)) = (app.cfg.token(), q.get("token")) {
         let cookie = format!("{COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000");
         return ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response();
     }
@@ -123,10 +137,10 @@ async fn ws_loop(app: Arc<App>, socket: WebSocket) -> anyhow::Result<()> {
     recent.reverse();
     let hello = json!({
         "t": "hello", "state": app.mgr.state().await, "actions": recent,
-        "idle_release_ms": app.cfg.idle_release.as_millis() as u64,
+        "idle_release_ms": app.cfg.idle_release().as_millis() as u64,
         "embedded_chrome": crate::chrome::is_embedded(),
         "downloads": app.mgr.downloads(),
-        "token": app.cfg.token.is_some(),
+        "token": app.cfg.token().is_some(),
     });
     tx.send(Message::Text(hello.to_string().into())).await?;
 

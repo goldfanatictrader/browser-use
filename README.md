@@ -4,7 +4,7 @@ A **browser-use MCP server in one Rust binary**, with **Chrome built in**, a **l
 watch every agent action, and **seamless takeover**: touch the mirror and you're driving, stop and the
 agent resumes. Works on a phone (tap = mouse, field tap opens your phone keyboard, no extra input form).
 
-- 🧠 **56 MCP tools**: navigation, snapshot refs, click/type/drag/fill_form/upload, dialogs, console, network,
+- 🧠 **70 MCP tools**: navigation, snapshot refs, click/type/drag/fill_form/upload, dialogs, console, network,
   cookies & storage, emulation, PDF, traces, **raw CDP**, **extensions**, sessions/tabs/windows
 - 🌐 **Built-in Chrome**: release binaries embed Chrome for Testing (Chromium on Linux arm64); nothing to install
 - 👀 **Mirror**: live screencast + timeline + agent cursor; full **Chrome DevTools** for any tab
@@ -13,7 +13,9 @@ agent resumes. Works on a phone (tap = mouse, field tap opens your phone keyboar
 - 📱 **Mobile-first**: tap/double-tap/long-press/drag/swipe/pinch; phone keyboard opens on the real field
 - 🗂 **Profiles & sessions**: persistent profiles (logins survive restarts), incognito sessions, multi-tab, windows — all in SQLite
 - 🧩 **Extensions**: install from Chrome Web Store / CRX / ZIP / folder, enable, disable, remove, open popup/options, chrome.storage
-- ☁️ **Local or remote**: stdio for Claude Desktop/Code, Streamable HTTP for VPS/cloud, **built-in Cloudflare tunnel**
+- ☁️ **Local or remote**: stdio for Claude Desktop/Code, Streamable HTTP for VPS/cloud, **built-in Cloudflare tunnel** (also startable by the agent: `tunnel_start`)
+- 🐳 **Container-safe**: falls back automatically when `/dev/shm` or the Chrome sandbox are unavailable (Codex cloud, Docker, CI)
+- ⬆️ **Self-update**: `browser-use-mcp update` / `server_update`
 - 🖥 **TUI dashboard** when run in a terminal (status, endpoints, QR code, sessions, live activity, logs)
 
 ## Install
@@ -193,10 +195,17 @@ JavaScript dialogs (alert/confirm/prompt) appear in the mirror and can be answer
 | Emulation & network | `emulate` (device, viewport, DPR, UA, geo, timezone, locale, dark mode, offline/3G, CPU) `set_extra_headers` `block_urls` |
 | Developer mode | `cdp` (any DevTools Protocol method, page or browser) `dom_query` `computed_style` `performance_metrics` `trace_start` `trace_stop` |
 | Extensions | `extension_install` `extension_list` `extension_remove` `extension_set_enabled` `extension_open` `extension_storage` |
+| Server control (every CLI option) | `server_info` `server_settings` (headed, sandbox, window, idle hand-back, mirror quality, Chrome path, restore) `server_set_token` `server_set_public_url` `server_listen` `server_unlisten` `server_update` `chrome_install` |
+| Tunnel | `tunnel_start` (quick or named) `tunnel_stop` `tunnel_status` |
+| Agent setup | `agent_list` `agent_config` `agent_install` |
 | Meta | `mirror_url` `human_status` |
 
 Elements are addressed by `ref` numbers from `snapshot`, by CSS `selector`, or by `x`/`y`. All interaction
 uses real mouse/keyboard events (visible in the mirror).
+
+Everything the CLI can do is also a tool, so an agent can manage the server from chat. Example — an agent
+running in a cloud sandbox (Codex cloud, Claude Code on the web, …): ask *“give me a link to watch the
+browser”* → it calls `tunnel_start` and replies with a public mirror link you can open on your phone.
 
 ## Options
 
@@ -213,6 +222,17 @@ uses real mouse/keyboard events (visible in the mirror).
 | `--idle-release` | `4` | Seconds of human inactivity before the agent resumes |
 | `--jpeg-quality` | `70` | Mirror quality |
 | `--stdio`, `--no-tui`, `--no-restore`, `--install-chrome`, `--no-sandbox` | | |
+
+Settings changed with `server_settings` are saved to `<data-dir>/settings.json`; CLI flags override them.
+
+## Update
+
+```bash
+browser-use-mcp update --check   # is there a newer release?
+browser-use-mcp update           # download the same OS/CPU + full/lite build, verify SHA256, replace this binary
+```
+
+Agents can do the same with the `server_update` tool. Restart the server (or reconnect the agent) afterwards.
 
 ## Releasing
 

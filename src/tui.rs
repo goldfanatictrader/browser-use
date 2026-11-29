@@ -220,10 +220,10 @@ fn draw(f: &mut ratatui::Frame, app: &App, ui: &Ui, mode: &str, started: Instant
         Line::from(vec![k("Tunnel"), Span::raw(tunnel)]),
         Line::from(vec![k("Chrome"), Span::raw(chrome)]),
         Line::from(vec![k("Data"), Span::raw(app.cfg.data_dir.display().to_string())]),
-        Line::from(vec![k("Takeover"), Span::raw(format!("touch the mirror; auto hand-back after {:.0}s idle", app.cfg.idle_release.as_secs_f32()))]),
+        Line::from(vec![k("Takeover"), Span::raw(format!("touch the mirror; auto hand-back after {:.0}s idle", app.cfg.idle_release().as_secs_f32()))]),
         Line::from(vec![k("Connect"), Span::styled(
             if mode == "stdio" { "browser-use-mcp install <agent>   (list: browser-use-mcp agents)".to_string() }
-            else { format!("browser-use-mcp install <agent> --url {}/mcp{}", app.base(), app.cfg.token.as_ref().map(|t| format!(" --token {t}")).unwrap_or_default()) },
+            else { format!("browser-use-mcp install <agent> --url {}/mcp{}", app.base(), app.cfg.token().map(|t| format!(" --token {t}")).unwrap_or_default()) },
             Style::default().fg(Color::Yellow))]),
         Line::from(match &ui.flash {
             Some((m, t)) if t.elapsed() < Duration::from_secs(3) => Span::styled(format!("» {m}"), Style::default().fg(Color::Yellow)),

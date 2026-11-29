@@ -365,6 +365,71 @@ pub struct ExtStorageP {
     pub profile: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateP {
+    #[schemars(description = "Only check for a newer version (default false).")]
+    pub check_only: Option<bool>,
+    #[schemars(description = "Reinstall even if up to date.")]
+    pub force: Option<bool>,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TunnelStartP {
+    #[schemars(description = "Cloudflare named-tunnel token (Zero Trust → Tunnels). Omit for a quick https://*.trycloudflare.com tunnel.")]
+    pub named_token: Option<String>,
+    #[schemars(description = "Seconds to wait for the public URL (default 30).")]
+    pub wait_s: Option<u64>,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SettingsP {
+    #[schemars(description = "Show a real Chrome window (CLI --headed).")]
+    pub headed: Option<bool>,
+    #[schemars(description = "Disable the Chrome sandbox (CLI --no-sandbox).")]
+    pub no_sandbox: Option<bool>,
+    #[schemars(description = "Viewport WIDTHxHEIGHT, e.g. 1440x900 (CLI --window).")]
+    pub window: Option<String>,
+    #[schemars(description = "Seconds of human inactivity before the agent resumes (CLI --idle-release).")]
+    pub idle_release: Option<f64>,
+    #[schemars(description = "Mirror JPEG quality 1-100 (CLI --jpeg-quality).")]
+    pub jpeg_quality: Option<i64>,
+    #[schemars(description = "Chrome executable to use instead of the built-in one; empty string = back to built-in (CLI --chrome).")]
+    pub chrome_path: Option<String>,
+    #[schemars(description = "Reopen persistent sessions on next start (CLI --no-restore = false).")]
+    pub restore: Option<bool>,
+    #[schemars(description = "Save to settings.json so they survive restarts (default true).")]
+    pub persist: Option<bool>,
+    #[schemars(description = "Restart running Chrome processes so browser settings apply now (default true). Tabs are reopened.")]
+    pub restart_browsers: Option<bool>,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TokenP {
+    #[schemars(description = "New access token. Omit to generate a random one.")]
+    pub token: Option<String>,
+    #[schemars(description = "Remove the token (only allowed when the server is not exposed).")]
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PublicUrlP {
+    #[schemars(description = "Public base URL for links, e.g. https://browser.example.com. Empty = clear (CLI --public-url).")]
+    pub url: String,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListenP {
+    #[schemars(description = "Extra address to serve MCP (/mcp) + mirror on, e.g. 0.0.0.0:7878 (CLI --http).")]
+    pub addr: String,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AgentP {
+    #[schemars(description = "claude-code, claude-desktop, claude-web, chatgpt, codex, cursor, windsurf, vscode, cline, gemini, zed, or all")]
+    pub agent: String,
+    #[schemars(description = "Remote MCP URL (https://HOST/mcp). Defaults to this server's public URL when a tunnel/public URL is active and the agent is remote-only.")]
+    pub url: Option<String>,
+    pub token: Option<String>,
+    #[schemars(description = "Server name in the agent (default browser).")]
+    pub name: Option<String>,
+    #[schemars(description = "Extra flags for locally launched servers, e.g. [\"--headed\"].")]
+    pub server_args: Option<Vec<String>>,
+}
+
 // ------------------------------------------------------------------ core
 
 impl BrowserMcp {
@@ -818,7 +883,7 @@ impl BrowserMcp {
     async fn scroll(&self, Parameters(p): Parameters<ScrollP>) -> Result<CallToolResult, ErrorData> {
         let args = json!({ "dx": p.dx, "dy": p.dy, "x": p.x, "y": p.y });
         self.act("scroll", args, |app, _, tab| async move {
-            let (w, h) = app.cfg.window;
+            let (w, h) = app.cfg.window();
             let x = p.x.unwrap_or(w as f64 / 2.0);
             let y = p.y.unwrap_or(h as f64 / 2.0);
             let dy = p.dy.unwrap_or(600.0);
@@ -1286,10 +1351,130 @@ impl BrowserMcp {
         .await
     }
 
+
+    // ---------- server control (every CLI option, as a tool)
+    #[tool(description = "Server status: version, mode, mirror/MCP/tunnel URLs, listeners, built-in Chrome, data dir and all settings.")]
+    async fn server_info(&self) -> Result<CallToolResult, ErrorData> {
+        let v = self.app.info().await;
+        Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&v).unwrap())]))
+    }
+
+    #[tool(description = "Open a public HTTPS tunnel (built-in Cloudflare) to the mirror and /mcp, and return the links to give the user. Generates an access token if none. Same as CLI --tunnel / --tunnel-token.")]
+    async fn tunnel_start(&self, Parameters(p): Parameters<TunnelStartP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("tunnel_start", json!({ "named": p.named_token.is_some() }), async move { app.tunnel_start(p.named_token, p.wait_s.unwrap_or(30)).await })
+            .await
+    }
+
+    #[tool(description = "Close the public tunnel.")]
+    async fn tunnel_stop(&self) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("tunnel_stop", json!({}), async move { app.tunnel_stop() }).await
+    }
+
+    #[tool(description = "Tunnel state and public URLs.")]
+    async fn tunnel_status(&self) -> Result<CallToolResult, ErrorData> {
+        let v = self.app.info().await;
+        Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&v["tunnel"]).unwrap())]))
+    }
+
+    #[tool(description = "Change server settings at runtime: headed window, sandbox, viewport size, idle hand-back, mirror quality, Chrome path, session restore (CLI --headed --no-sandbox --window --idle-release --jpeg-quality --chrome --no-restore).")]
+    async fn server_settings(&self, Parameters(p): Parameters<SettingsP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        let args = json!({ "headed": p.headed, "no_sandbox": p.no_sandbox, "window": p.window, "idle_release": p.idle_release,
+                           "jpeg_quality": p.jpeg_quality, "chrome_path": p.chrome_path, "restore": p.restore });
+        self.manage("server_settings", args, async move { app.apply_settings(p).await }).await
+    }
+
+    #[tool(description = "Set, rotate or clear the access token for /mcp and the mirror (CLI --token). Connected remote agents must be updated with the new token.")]
+    async fn server_set_token(&self, Parameters(p): Parameters<TokenP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("server_set_token", json!({ "clear": p.clear }), async move { app.set_token(p.token, p.clear.unwrap_or(false)) }).await
+    }
+
+    #[tool(description = "Set the public base URL used in mirror/MCP links (CLI --public-url), e.g. behind your own reverse proxy.")]
+    async fn server_set_public_url(&self, Parameters(p): Parameters<PublicUrlP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("server_set_public_url", json!({ "url": p.url }), async move {
+            let u = p.url.trim().trim_end_matches('/').to_string();
+            app.cfg.update(|s| s.public_url = (!u.is_empty()).then(|| u.clone()));
+            app.cfg.persist()?;
+            if u.is_empty() { app.set_public_base(&app.local_base.clone()) } else { app.set_public_base(&u) }
+            Ok(format!("links now use {}\nmirror: {}\nmcp: {}", app.base(), app.mirror_url(), app.mcp_url()))
+        })
+        .await
+    }
+
+    #[tool(description = "Also serve MCP (/mcp) + mirror on another address, e.g. 0.0.0.0:7878 for LAN/VPS access (CLI --http). Non-loopback addresses require a token (generated if missing).")]
+    async fn server_listen(&self, Parameters(p): Parameters<ListenP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("server_listen", json!({ "addr": p.addr }), async move { app.listen(&p.addr).await }).await
+    }
+
+    #[tool(description = "Stop an extra listener started with server_listen.")]
+    async fn server_unlisten(&self, Parameters(p): Parameters<ListenP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("server_unlisten", json!({ "addr": p.addr }), async move {
+            match app.listeners.lock().remove(&p.addr) {
+                Some(h) => { h.abort(); Ok(format!("stopped listening on {}", p.addr)) }
+                None => Err(anyhow!("not listening on {}", p.addr)),
+            }
+        })
+        .await
+    }
+
+    #[tool(description = "Extract (built-in) or download Chrome now and report its path and version (CLI --install-chrome).")]
+    async fn chrome_install(&self) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("chrome_install", json!({}), async move {
+            let p = app.mgr.exe().await?;
+            let ver = std::process::Command::new(&p).arg("--version").output().ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| "?".into());
+            Ok(format!("{}\n{} ({})", p.display(), ver, if crate::chrome::is_embedded() && app.cfg.chrome().is_none() { "built-in" } else { "external/downloaded" }))
+        })
+        .await
+    }
+
+    #[tool(description = "Update this server binary to the latest GitHub release (same OS/CPU, full/lite), SHA256-verified (CLI `update`). The new version runs after the server restarts.")]
+    async fn server_update(&self, Parameters(p): Parameters<UpdateP>) -> Result<CallToolResult, ErrorData> {
+        self.manage("server_update", json!({ "check_only": p.check_only, "force": p.force }), async move {
+            if p.check_only.unwrap_or(false) {
+                let c = crate::update::check().await?;
+                Ok(format!("current {} · latest {} · {}", c.current, c.latest, if c.available { "update available" } else { "up to date" }))
+            } else {
+                crate::update::update(p.force.unwrap_or(false)).await
+            }
+        })
+        .await
+    }
+
+    #[tool(description = "List agent apps this server can be connected to (Claude, ChatGPT, Codex, Cursor, VS Code, Gemini, …) and which are installed on the server machine (CLI `agents`).")]
+    async fn agent_list(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(CallToolResult::success(vec![ContentBlock::text(crate::setup::list())]))
+    }
+
+    #[tool(description = "Show the MCP config or setup steps for an agent app, without changing anything (CLI `config`). For chatgpt / claude-web this returns the steps with this server's public URL when a tunnel is active.")]
+    async fn agent_config(&self, Parameters(p): Parameters<AgentP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("agent_config", json!({ "agent": p.agent, "url": p.url }), async move { app.agent_setup(p, false) }).await
+    }
+
+    #[tool(description = "Write this server into an agent app's MCP config on the server machine (CLI `install`). Use agent \"all\" for every detected app.")]
+    async fn agent_install(&self, Parameters(p): Parameters<AgentP>) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        self.manage("agent_install", json!({ "agent": p.agent, "url": p.url }), async move { app.agent_setup(p, true) }).await
+    }
+
     // ---------- meta
-    #[tool(description = "URL of the live mirror where the human watches (and can take over) this browser.")]
+    #[tool(description = "URL of the live mirror where the human watches (and can take over) this browser. If it is a 127.0.0.1 address the user can't open it from another device: call tunnel_start to get a public link.")]
     async fn mirror_url(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::success(vec![ContentBlock::text(self.app.mirror_url())]))
+        let u = self.app.mirror_url();
+        let hint = if u.contains("://127.0.0.1") || u.contains("://localhost") {
+            "\n(local only — reachable from this machine. For a link the user can open on their phone or another computer, call tunnel_start.)"
+        } else {
+            ""
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!("{u}{hint}"))]))
     }
 
     #[tool(description = "Whether a human currently controls the current session.")]
@@ -1311,7 +1496,9 @@ impl ServerHandler for BrowserMcp {
             "Browser automation with a built-in Chrome. Workflow: navigate → snapshot (numbered refs) → click/type by ref. \
              A human may watch live in the mirror (see mirror_url) and take over at any moment; your calls then wait \
              and resume automatically. When a result starts with [human], re-snapshot before continuing. \
-             Use session_create with a profile for persistent logins, or incognito:true for a throwaway context.",
+             Use session_create with a profile for persistent logins, or incognito:true for a throwaway context. \
+             When the user wants to watch or take over from their own device, call tunnel_start and give them the mirror link. \
+             Every CLI option is also a tool (server_settings, server_listen, server_set_token, tunnel_*, agent_*).",
         )
     }
 }

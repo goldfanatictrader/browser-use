@@ -4,6 +4,7 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    println!("cargo:rustc-env=BUM_TARGET={}", env::var("TARGET").unwrap());
     println!("cargo:rerun-if-env-changed=BUM_CHROME_ZIP");
     println!("cargo:rerun-if-env-changed=BUM_CHROME_ID");
     println!("cargo:rerun-if-env-changed=BUM_CHROME_EXE");

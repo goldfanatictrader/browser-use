@@ -49,10 +49,27 @@ async fn resolve(data_dir: &std::path::Path) -> Result<PathBuf> {
     Err(anyhow!("this build has no embedded cloudflared and none was found on PATH"))
 }
 
-/// Start (and keep restarting) the tunnel. `token` = named tunnel; None = quick tunnel.
-pub async fn start(app: Arc<App>, port: u16, token: Option<String>, print: bool) -> Result<()> {
+pub struct Tunnel {
+    task: tokio::task::JoinHandle<()>,
+    pub named: bool,
+    pub url: Arc<parking_lot::RwLock<Option<String>>>,
+    pub last_error: Arc<parking_lot::RwLock<Option<String>>>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.task.abort(); // drops the child → kill_on_drop
+    }
+}
+
+/// Start (and keep restarting) cloudflared. `token` = named tunnel; None = quick tunnel.
+pub async fn start(app: Arc<App>, port: u16, token: Option<String>, print: bool) -> Result<Tunnel> {
     let exe = resolve(&app.cfg.data_dir).await?;
-    tokio::spawn(async move {
+    let url: Arc<parking_lot::RwLock<Option<String>>> = Default::default();
+    let last_error: Arc<parking_lot::RwLock<Option<String>>> = Default::default();
+    let named = token.is_some();
+    let (u2, e2) = (url.clone(), last_error.clone());
+    let task = tokio::spawn(async move {
         let mut backoff = 1u64;
         loop {
             let mut cmd = Command::new(&exe);
@@ -69,40 +86,52 @@ pub async fn start(app: Arc<App>, port: u16, token: Option<String>, print: bool)
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    *e2.write() = Some(format!("cloudflared failed to start: {e}"));
                     tracing::error!("cloudflared failed to start: {e}");
                     return;
                 }
             };
-            tracing::info!("cloudflared started ({})", if token.is_some() { "named tunnel" } else { "quick tunnel" });
-            if let Some(err) = child.stderr.take() {
+            tracing::info!("cloudflared started ({})", if named { "named tunnel" } else { "quick tunnel" });
+            let stderr = child.stderr.take();
+            let (app2, u3, e3) = (app.clone(), u2.clone(), e2.clone());
+            let reader = tokio::spawn(async move {
+                let Some(err) = stderr else { return };
                 let mut lines = BufReader::new(err).lines();
-                let app2 = app.clone();
-                tokio::spawn(async move {
-                    while let Ok(Some(l)) = lines.next_line().await {
-                        tracing::debug!("cloudflared: {l}");
-                        if let Some(i) = l.find("https://")
-                            && let Some(url) = l[i..].split_whitespace().next()
-                            && url.contains(".trycloudflare.com")
-                        {
-                            let url = url.trim_end_matches(['|', ' ']).to_string();
-                            app2.set_public_base(&url);
-                            tracing::info!("tunnel ready: {url}");
-                            if print {
-                                eprintln!(" Tunnel   : {}", app2.mirror_url());
-                                eprintln!("            MCP {}", app2.mcp_url());
-                            }
-                        }
-                        if l.contains("Registered tunnel connection") {
-                            tracing::info!("tunnel connection registered");
+                while let Ok(Some(l)) = lines.next_line().await {
+                    tracing::debug!("cloudflared: {l}");
+                    if let Some(i) = l.find("https://")
+                        && let Some(found) = l[i..].split_whitespace().next()
+                        && found.contains(".trycloudflare.com")
+                    {
+                        let found = found.trim_end_matches(['|', ' ']).to_string();
+                        app2.set_public_base(&found);
+                        *u3.write() = Some(found.clone());
+                        *e3.write() = None;
+                        tracing::info!("tunnel ready: {found}");
+                        if print {
+                            eprintln!(" Tunnel   : {}", app2.mirror_url());
+                            eprintln!("            MCP {}", app2.mcp_url());
                         }
                     }
-                });
-            }
+                    if l.contains("Registered tunnel connection") {
+                        *e3.write() = None;
+                        if named && u3.read().is_none() {
+                            *u3.write() = Some(app2.base());
+                        }
+                        tracing::info!("tunnel connection registered");
+                    }
+                    if l.contains(" ERR ") || l.contains("error=") {
+                        *e3.write() = Some(l.chars().take(300).collect());
+                    }
+                }
+            });
             let st = child.wait().await;
+            reader.abort();
+            *u2.write() = None;
             tracing::warn!("cloudflared exited ({st:?}); restarting in {backoff}s");
             tokio::time::sleep(Duration::from_secs(backoff)).await;
             backoff = (backoff * 2).min(30);
         }
     });
-    Ok(())
+    Ok(Tunnel { task, named, url, last_error })
 }

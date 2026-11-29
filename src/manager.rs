@@ -5,7 +5,7 @@ use crate::{
     db::{Db, SessionRow, now_ms},
     js,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use chromiumoxide::{
     Browser, BrowserConfig, Page,
@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::{OnceCell, broadcast};
+use tokio::sync::broadcast;
 
 #[derive(Clone)]
 pub struct Frame {
@@ -91,7 +91,9 @@ pub struct Manager {
     pub db: Db,
     pub bus: Bus,
     me: Weak<Manager>,
-    exe: OnceCell<PathBuf>,
+    exe: tokio::sync::Mutex<Option<(Option<PathBuf>, PathBuf)>>,
+    /// set after a launch needed container-safe flags (no /dev/shm, no sandbox, no zygote)
+    safe_mode: std::sync::atomic::AtomicBool,
     instances: tokio::sync::Mutex<HashMap<String, Arc<Instance>>>,
     sessions: RwLock<HashMap<String, Arc<Session>>>,
     order: RwLock<Vec<String>>,
@@ -112,7 +114,8 @@ impl Manager {
             db,
             bus,
             me: me.clone(),
-            exe: OnceCell::new(),
+            exe: Default::default(),
+            safe_mode: Default::default(),
             instances: Default::default(),
             sessions: Default::default(),
             order: Default::default(),
@@ -129,11 +132,22 @@ impl Manager {
         self.me.upgrade().expect("manager alive")
     }
 
-    async fn exe(&self) -> Result<PathBuf> {
-        self.exe
-            .get_or_try_init(|| crate::chrome::resolve(&self.cfg.data_dir, self.cfg.chrome.clone()))
-            .await
-            .cloned()
+    /// Chrome executable for the current `chrome` setting (re-resolved when the setting changes).
+    pub async fn exe(&self) -> Result<PathBuf> {
+        let want = self.cfg.chrome();
+        let mut g = self.exe.lock().await;
+        if let Some((k, p)) = g.as_ref()
+            && *k == want
+        {
+            return Ok(p.clone());
+        }
+        let p = crate::chrome::resolve(&self.cfg.data_dir, want.clone()).await?;
+        *g = Some((want, p.clone()));
+        Ok(p)
+    }
+
+    pub fn safe_mode(&self) -> bool {
+        self.safe_mode.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     // ---------------------------------------------------------------- instances
@@ -153,7 +167,7 @@ impl Manager {
         };
         std::fs::create_dir_all(&udd)?;
         clear_stale_lock(&udd)?;
-        let (w, h) = self.cfg.window;
+        let (w, h) = self.cfg.window();
         // Our own flag set (chromiumoxide's defaults add --enable-automation and --disable-extensions).
         let mut exts = if incognito { vec![] } else { self.db.extensions(profile).unwrap_or_default() };
         exts.insert(0, helper_extension(&self.cfg.data_dir)?);
@@ -165,7 +179,7 @@ impl Manager {
             .launch_timeout(Duration::from_secs(60))
             .request_timeout(Duration::from_secs(60))
             .disable_default_args()
-            .args([
+            .flags(&[
                 "--disable-background-networking",
                 "--disable-background-timer-throttling",
                 "--disable-backgrounding-occluded-windows",
@@ -190,13 +204,39 @@ impl Manager {
                 "--disable-features=Translate,TranslateUI,MediaRouter,OptimizationHints,DisableLoadExtensionCommandLineSwitch,ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled",
             ])
             .extensions([exts.join(",")]);
-        b = if self.cfg.headed { b.with_head() } else { b.new_headless_mode() };
-        if self.cfg.no_sandbox {
+        b = if self.cfg.headed() { b.with_head() } else { b.new_headless_mode() };
+        let safe_args = ["--no-zygote", "--disable-gpu", "--disable-software-rasterizer", "--disable-dev-shm-usage"];
+        let tmp_for_chrome = self.cfg.data_dir.join("tmp");
+        let _ = std::fs::create_dir_all(&tmp_for_chrome);
+        let envs: std::collections::HashMap<String, String> =
+            [("TMPDIR".to_string(), tmp_for_chrome.to_string_lossy().to_string())].into();
+        let b_safe = b.clone().no_sandbox().flags(&safe_args).envs(envs.clone());
+        if self.cfg.no_sandbox() {
             b = b.no_sandbox();
         }
-        let conf = b.build().map_err(|e| anyhow!(e))?;
+        if self.safe_mode() || !dev_shm_writable() {
+            b = b_safe.clone();
+            self.safe_mode.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         tracing::info!("launching Chrome for profile `{key}` ({})", exe.display());
-        let (browser, mut handler) = Browser::launch(conf).await.context("launch Chrome")?;
+        let (browser, mut handler) = match Browser::launch(b.build().map_err(|e| anyhow!(e))?).await {
+            Ok(x) => x,
+            Err(e) if !self.safe_mode() => {
+                // containers (Codex cloud, Docker, CI): unwritable /dev/shm, no user namespaces, …
+                let msg = e.to_string();
+                tracing::warn!("Chrome failed to start ({}); retrying in container-safe mode", msg.lines().next().unwrap_or(""));
+                clear_stale_lock(&udd)?;
+                let r = Browser::launch(b_safe.build().map_err(|e| anyhow!(e))?).await;
+                match r {
+                    Ok(x) => {
+                        self.safe_mode.store(true, std::sync::atomic::Ordering::Relaxed);
+                        x
+                    }
+                    Err(e2) => return Err(anyhow!("launch Chrome: {e2}\n(first attempt: {msg})")),
+                }
+            }
+            Err(e) => return Err(anyhow!("launch Chrome: {e}")),
+        };
         let k2 = key.clone();
         tokio::spawn(async move {
             while let Some(ev) = handler.next().await {
@@ -213,7 +253,7 @@ impl Manager {
             .next()
             .unwrap_or("")
             .to_string();
-        let ua = if self.cfg.headed {
+        let ua = if self.cfg.headed() {
             None
         } else {
             browser.user_agent().await.ok().map(|u| u.replace("HeadlessChrome", "Chrome"))
@@ -614,7 +654,7 @@ impl Manager {
             Some(t) => t.page.url().await.ok().flatten(),
             None => None,
         };
-        if let Some((tid, summary)) = s.control.maybe_release(self.cfg.idle_release, force, url) {
+        if let Some((tid, summary)) = s.control.maybe_release(self.cfg.idle_release(), force, url) {
             if let Some(id) = tid {
                 let _ = self.db.takeover_end(id, &summary);
             }
@@ -683,7 +723,7 @@ impl Manager {
         let mut frames = tab.page.event_listener::<EventScreencastFrame>().await?;
         let params = StartScreencastParams::builder()
             .format(StartScreencastFormat::Jpeg)
-            .quality(self.cfg.jpeg_quality)
+            .quality(self.cfg.jpeg_quality())
             .max_width(2000)
             .max_height(2000)
             .every_nth_frame(1)
@@ -977,4 +1017,53 @@ fn helper_extension(data_dir: &std::path::Path) -> Result<String> {
         std::fs::write(&man, r#"{"manifest_version":3,"name":"browser-use helper","version":"1.0","description":"Keeps the extension system enabled for browser-use-mcp."}"#)?;
     }
     Ok(dir.to_string_lossy().to_string())
+}
+
+/// Can this process create files in /dev/shm? (Chrome aborts at startup when it can't.)
+pub fn dev_shm_writable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let p = std::path::Path::new("/dev/shm").join(format!(".bum-probe-{}", std::process::id()));
+        match std::fs::File::create(&p) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&p);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+impl Manager {
+    /// Close every Chrome so changed launch settings apply; sessions are reopened with their tabs.
+    pub async fn restart_all(&self) -> Result<()> {
+        let keys: Vec<String> = self.instances.lock().await.keys().cloned().collect();
+        for k in keys {
+            if k == INCOGNITO_KEY {
+                continue; // ephemeral contexts can't be carried over
+            }
+            self.restart_profile(&k).await?;
+        }
+        Ok(())
+    }
+}
+
+/// chromiumoxide renders every arg as `--{key}[={values}]`, so keys must be passed without the
+/// leading dashes, and `key=value` as a pair (otherwise Chrome receives `----flag` and ignores it).
+trait ChromeArgs: Sized {
+    fn flags(self, list: &[&str]) -> Self;
+}
+impl ChromeArgs for chromiumoxide::browser::BrowserConfigBuilder {
+    fn flags(self, list: &[&str]) -> Self {
+        let keys: Vec<String> = list.iter().map(|s| s.trim_start_matches('-')).filter(|s| !s.contains('=')).map(String::from).collect();
+        let pairs: Vec<(String, String)> = list
+            .iter()
+            .filter_map(|s| s.trim_start_matches('-').split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect();
+        self.args(keys).args(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
 }

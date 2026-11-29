@@ -33,6 +33,14 @@ pub async fn resolve(data_dir: &Path, override_path: Option<PathBuf>) -> Result<
             let d = dir.clone();
             tokio::task::spawn_blocking(move || extract_zip(zip, &d)).await??;
             fs::write(&marker, embedded::CHROME_ID)?;
+            // drop Chrome builds left by older versions of this binary
+            if let Ok(rd) = fs::read_dir(&root) {
+                for e in rd.flatten() {
+                    if e.path() != dir && e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        let _ = fs::remove_dir_all(e.path());
+                    }
+                }
+            }
         }
         return find_exe(&dir, embedded::CHROME_EXE);
     }
