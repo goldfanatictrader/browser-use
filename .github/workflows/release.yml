@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
   workflow_dispatch:
 
@@ -106,9 +107,10 @@ jobs:
             fi
           done
           rm -f dist/lite-bin*
-          cd dist && for f in *; do
+          cd dist && for f in *.tar.gz *.zip; do
+            [[ -e "$f" ]] || continue
             if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
-          done > "SHA256SUMS-${{ matrix.target }}.txt"
+          done > "../SHA256SUMS-${{ matrix.target }}.txt" && mv "../SHA256SUMS-${{ matrix.target }}.txt" .
           ls -la
 
       - uses: actions/upload-artifact@v4
