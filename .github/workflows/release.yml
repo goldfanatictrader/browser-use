@@ -23,8 +23,8 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-gnu,  os: ubuntu-22.04,     chrome: cft:linux64,   cloudflared: cloudflared-linux-amd64,       ext: "" }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, chrome: playwright,    cloudflared: cloudflared-linux-arm64,       ext: "" }
-          - { target: x86_64-apple-darwin,       os: macos-14,         chrome: cft:mac-x64,   cloudflared: cloudflared-darwin-amd64.tgz,  ext: "" }
-          - { target: aarch64-apple-darwin,      os: macos-14,         chrome: cft:mac-arm64, cloudflared: cloudflared-darwin-arm64.tgz,  ext: "" }
+          - { target: x86_64-apple-darwin,       os: macos-latest,        chrome: cft:mac-x64,   cloudflared: cloudflared-darwin-amd64.tgz,  ext: "" }
+          - { target: aarch64-apple-darwin,      os: macos-latest,        chrome: cft:mac-arm64, cloudflared: cloudflared-darwin-arm64.tgz,  ext: "" }
           - { target: x86_64-pc-windows-msvc,    os: windows-latest,   chrome: cft:win64,     cloudflared: cloudflared-windows-amd64.exe, ext: ".exe" }
           # Windows on ARM runs the x64 Chrome/cloudflared through built-in emulation
           - { target: aarch64-pc-windows-msvc,   os: windows-latest,   chrome: cft:win64,     cloudflared: cloudflared-windows-amd64.exe, ext: ".exe" }
