@@ -162,6 +162,12 @@ uses real mouse/keyboard events (visible in the mirror).
 | `--jpeg-quality` | `70` | Mirror quality |
 | `--stdio`, `--no-tui`, `--no-restore`, `--install-chrome`, `--no-sandbox` | | |
 
+## Releasing
+
+CI does not build on ordinary pushes. To publish a release, bump `version` in `Cargo.toml`, push, then either
+open **Actions → build & release → Run workflow**, or push a tag (`git tag v0.2.0 && git push origin v0.2.0`).
+The workflow builds all 6 targets (full + lite) and publishes the GitHub release.
+
 ## Build from source
 
 ```bash

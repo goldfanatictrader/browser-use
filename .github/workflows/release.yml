@@ -1,12 +1,12 @@
 name: build & release
 
+# Builds run only when you ask for a release — never on ordinary pushes:
+#   • Actions tab → "build & release" → Run workflow   (releases the version in Cargo.toml)
+#   • or push a tag:  git tag v0.2.0 && git push origin v0.2.0
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-    paths-ignore: ["**.md", "docs/**", "LICENSE"]
-  pull_request:
   workflow_dispatch:
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: write
@@ -119,10 +119,9 @@ jobs:
           path: dist/*
           compression-level: 0
 
-  # Every push to main publishes (or updates) the release for the version in Cargo.toml.
-  # Bump `version` in Cargo.toml to cut a new release; tags are created by this job.
+  # Publishes (or updates) the release for the version in Cargo.toml; the tag is created by this job.
   release:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
