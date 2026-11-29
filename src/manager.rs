@@ -53,6 +53,11 @@ impl Bus {
 
 pub struct Instance {
     pub key: String,
+    /// attached to an external browser (connect mode): never closed or restarted by us
+    pub external: bool,
+    /// native mode: installed Chrome spawned by us without automation flags
+    pub native: bool,
+    child: Option<std::sync::Mutex<std::process::Child>>,
     pub browser: Browser,
     /// headless UA with "HeadlessChrome" replaced (sites block the headless token)
     pub ua: Option<String>,
@@ -106,6 +111,8 @@ pub struct Manager {
 }
 
 const INCOGNITO_KEY: &str = "__incognito";
+pub const CONNECTED_KEY: &str = "__connected";
+pub const CONNECTED_PROFILE: &str = "connected";
 
 impl Manager {
     pub fn new(cfg: Arc<Config>, db: Db, bus: Bus) -> Arc<Self> {
@@ -152,7 +159,17 @@ impl Manager {
 
     // ---------------------------------------------------------------- instances
 
+    pub fn connected(&self) -> bool {
+        self.cfg.connect().is_some()
+    }
+
     async fn instance(&self, profile: &str, incognito: bool) -> Result<Arc<Instance>> {
+        if let Some(url) = self.cfg.connect() {
+            return self.connected_instance(&url).await;
+        }
+        if self.cfg.native() {
+            return self.native_instance(profile).await;
+        }
         let key = if incognito { INCOGNITO_KEY.to_string() } else { profile.to_string() };
         let mut map = self.instances.lock().await;
         if let Some(i) = map.get(&key) {
@@ -200,11 +217,19 @@ impl Manager {
                 "--hide-crash-restore-bubble",
                 "--force-color-profile=srgb",
                 "--enable-unsafe-extension-debugging",
-                "--disable-blink-features=AutomationControlled",
                 "--disable-features=Translate,TranslateUI,MediaRouter,OptimizationHints,DisableLoadExtensionCommandLineSwitch,ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled",
             ])
             .extensions([exts.join(",")]);
+        if self.cfg.stealth() {
+            b = b.flags(&["--disable-blink-features=AutomationControlled"]);
+        }
         b = if self.cfg.headed() { b.with_head() } else { b.new_headless_mode() };
+        if self.cfg.headed()
+            && let Ok(Some(d)) = crate::native::display(w, h)
+            && std::env::var("DISPLAY").map(|v| v.is_empty()).unwrap_or(true)
+        {
+            b = b.envs([("DISPLAY".to_string(), d)]);
+        }
         let safe_args = ["--no-zygote", "--disable-gpu", "--disable-software-rasterizer", "--disable-dev-shm-usage"];
         let tmp_for_chrome = self.cfg.data_dir.join("tmp");
         let _ = std::fs::create_dir_all(&tmp_for_chrome);
@@ -253,12 +278,12 @@ impl Manager {
             .next()
             .unwrap_or("")
             .to_string();
-        let ua = if self.cfg.headed() {
+        let ua = if self.cfg.headed() || !self.cfg.stealth() {
             None
         } else {
             browser.user_agent().await.ok().map(|u| u.replace("HeadlessChrome", "Chrome"))
         };
-        let inst = Arc::new(Instance { key: key.clone(), browser, ua, devtools, tmp_dir: tmp });
+        let inst = Arc::new(Instance { key: key.clone(), external: false, native: false, child: None, browser, ua, devtools, tmp_dir: tmp });
         self.spawn_target_watch(inst.clone()).await?;
         self.setup_downloads(&inst, None).await;
         map.insert(key, inst.clone());
@@ -266,6 +291,163 @@ impl Manager {
             self.db.upsert_profile(profile)?;
         }
         Ok(inst)
+    }
+
+    /// Native mode: spawn the installed Chrome ourselves (no automation flags) and attach over CDP.
+    /// Incognito sessions use a browser context inside the same Chrome.
+    async fn native_instance(&self, profile: &str) -> Result<Arc<Instance>> {
+        let mut map = self.instances.lock().await;
+        if let Some(i) = map.get(profile) {
+            return Ok(i.clone());
+        }
+        let exe = match self.cfg.chrome() {
+            Some(p) => p,
+            None => crate::native::system_chrome()
+                .ok_or_else(|| anyhow!("native mode needs Google Chrome installed on this machine. {}", crate::native::install_hint()))?,
+        };
+        let udd = self.cfg.data_dir.join("native-profiles").join(profile);
+        std::fs::create_dir_all(&udd)?;
+        clear_stale_lock(&udd)?;
+        let (w, h) = self.cfg.window();
+        let disp = crate::native::display(w, h)?;
+        let exts = self.db.extensions(profile).unwrap_or_default();
+        let (exe2, udd2, disp2) = (exe.clone(), udd.clone(), disp.clone());
+        let has_ext = !exts.is_empty();
+        let sp = tokio::task::spawn_blocking(move || crate::native::spawn(&exe2, &udd2, (w, h), disp2, has_ext)).await??;
+        chromiumoxide::handler::MINIMAL.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cfg = chromiumoxide::handler::HandlerConfig { ignore_https_errors: false, viewport: None, ..Default::default() };
+        let (browser, mut handler) = Browser::connect_with_config(sp.ws.clone(), cfg).await.map_err(|e| anyhow!("attach to native Chrome: {e}"))?;
+        let k2 = profile.to_string();
+        tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                if let Err(e) = ev {
+                    tracing::debug!("native[{k2}]: {e}");
+                }
+            }
+            tracing::info!("native[{k2}] connection closed");
+        });
+        let devtools = sp.ws.trim_start_matches("ws://").split('/').next().unwrap_or("").to_string();
+        tracing::info!(
+            "native Chrome for `{profile}`: {} as {}{}",
+            exe.display(),
+            sp.as_user,
+            disp.as_ref().map(|d| format!(" on DISPLAY {d}")).unwrap_or_default()
+        );
+        let inst = Arc::new(Instance {
+            key: profile.to_string(),
+            external: false,
+            native: true,
+            child: Some(std::sync::Mutex::new(sp.child)),
+            browser,
+            ua: None,
+            devtools,
+            tmp_dir: None,
+        });
+        self.spawn_target_watch(inst.clone()).await?;
+        self.setup_downloads(&inst, None).await;
+        for path in exts {
+            let cmd = crate::emulate::Raw { method: "Extensions.loadUnpacked".into(), params: json!({ "path": path }) };
+            if let Err(e) = inst.browser.execute(cmd).await {
+                tracing::warn!("load extension {path}: {e}");
+            }
+        }
+        map.insert(profile.to_string(), inst.clone());
+        self.db.upsert_profile(profile)?;
+        Ok(inst)
+    }
+
+    /// Connect mode: attach to the external browser once and share it between sessions.
+    async fn connected_instance(&self, url: &str) -> Result<Arc<Instance>> {
+        let mut map = self.instances.lock().await;
+        if let Some(i) = map.get(CONNECTED_KEY) {
+            return Ok(i.clone());
+        }
+        chromiumoxide::handler::MINIMAL.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cfg = chromiumoxide::handler::HandlerConfig { ignore_https_errors: false, viewport: None, ..Default::default() };
+        let (browser, mut handler) = tokio::time::timeout(Duration::from_secs(20), Browser::connect_with_config(url.to_string(), cfg))
+            .await
+            .map_err(|_| anyhow!("timed out connecting to {url}"))?
+            .map_err(|e| anyhow!("connect to {url}: {e} — is the browser running and its DevTools endpoint reachable?"))?;
+        tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                if let Err(e) = ev {
+                    tracing::debug!("connected browser: {e}");
+                }
+            }
+            tracing::warn!("connection to the external browser closed");
+        });
+        let devtools = browser
+            .websocket_address()
+            .trim_start_matches("wss://")
+            .trim_start_matches("ws://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        tracing::info!("connected to external browser at {url}");
+        let inst = Arc::new(Instance { key: CONNECTED_KEY.into(), external: true, native: false, child: None, browser, ua: None, devtools, tmp_dir: None });
+        self.spawn_target_watch(inst.clone()).await?;
+        map.insert(CONNECTED_KEY.into(), inst.clone());
+        Ok(inst)
+    }
+
+    pub fn backend_name(&self) -> String {
+        if let Some(u) = self.cfg.connect() {
+            format!("connected browser ({u})")
+        } else if self.cfg.native() {
+            format!(
+                "native Chrome ({})",
+                self.cfg.chrome().or_else(crate::native::system_chrome).map(|p| p.display().to_string()).unwrap_or("not installed".into())
+            )
+        } else {
+            "built-in Chrome".into()
+        }
+    }
+
+    /// Backend changed (native/built-in/connect): close our browsers, detach external ones, forget sessions.
+    pub async fn switch_backend(&self) {
+        let insts: Vec<_> = self.instances.lock().await.drain().map(|(_, v)| v).collect();
+        for i in &insts {
+            if !i.external {
+                let _ = tokio::time::timeout(Duration::from_secs(5), i.browser.execute(CloseParams::default())).await;
+            }
+        }
+        drop(insts);
+        let ids: Vec<String> = self.order.read().clone();
+        for id in ids {
+            if let Some(s) = self.sessions.write().remove(&id) {
+                for t in s.tabs.read().iter() {
+                    self.tabs.write().remove(t);
+                    self.stop_cast(t);
+                }
+            }
+            let _ = self.db.close_session(&id);
+        }
+        self.order.write().clear();
+        *self.current_session.write() = None;
+        chromiumoxide::handler::MINIMAL.store(self.cfg.native() || self.cfg.connect().is_some(), std::sync::atomic::Ordering::Relaxed);
+        self.push_state().await;
+    }
+
+    /// Forget the external browser (connect mode switched or off) without closing it.
+    pub async fn drop_connection(&self) {
+        let inst = self.instances.lock().await.remove(CONNECTED_KEY);
+        if inst.is_none() {
+            return;
+        }
+        let ids: Vec<String> = self.sessions().iter().filter(|s| s.instance.external).map(|s| s.id.clone()).collect();
+        for id in ids {
+            if let Some(s) = self.sessions.write().remove(&id) {
+                for t in s.tabs.read().iter() {
+                    self.tabs.write().remove(t);
+                    self.stop_cast(t);
+                }
+            }
+            self.order.write().retain(|x| x != &id);
+            let _ = self.db.close_session(&id);
+        }
+        *self.current_session.write() = self.order.read().last().cloned();
+        self.push_state().await;
     }
 
     /// Adopt popups/new tabs opened by pages we own; drop tabs that died.
@@ -341,11 +523,19 @@ impl Manager {
         id: Option<String>,
         urls: Vec<String>,
     ) -> Result<Arc<Session>> {
-        let profile = profile.unwrap_or_else(|| "default".into());
-        validate_profile(&profile)?;
+        let profile = if self.connected() { CONNECTED_PROFILE.to_string() } else { profile.unwrap_or_else(|| "default".into()) };
+        if !self.connected() {
+            validate_profile(&profile)?;
+        }
         let inst = self.instance(&profile, incognito).await?;
         let context_id = if incognito {
-            let id = inst.browser.create_browser_context(CreateBrowserContextParams::default()).await?;
+            let id = inst.browser.create_browser_context(CreateBrowserContextParams::default()).await.map_err(|e| {
+                if inst.external {
+                    anyhow!("the connected browser does not support incognito contexts ({e})")
+                } else {
+                    anyhow!(e)
+                }
+            })?;
             self.setup_downloads(&inst, Some(id.clone())).await;
             Some(id)
         } else {
@@ -370,7 +560,20 @@ impl Manager {
 
         // Adopt the instance's initial blank tab if nobody owns it, else open fresh tabs.
         let mut opened = false;
-        if !incognito && urls.len() <= 1 {
+        if inst.external && !incognito {
+            // connect mode: the browser's existing tabs belong to this session
+            for p in inst.browser.pages().await.unwrap_or_default() {
+                if self.tabs.read().contains_key(p.target_id().as_ref()) {
+                    continue;
+                }
+                self.register_tab(&s, p, true).await?;
+                opened = true;
+            }
+            if opened && !urls.is_empty() {
+                self.new_tab(&s, &urls[0], false).await?;
+            }
+        }
+        if !opened && !incognito && urls.len() <= 1 {
             for p in inst.browser.pages().await.unwrap_or_default() {
                 let tid = p.target_id().as_ref().to_string();
                 if self.tabs.read().contains_key(&tid) {
@@ -486,12 +689,14 @@ impl Manager {
             .map(|r| *r.result.window_id.inner());
         let id = tid.as_ref().to_string();
         let log = crate::tablog::TabLog::attach(&page, &id, self.bus.clone()).await;
-        if let Some(ua) = &s.instance.ua {
-            let _ = page.set_user_agent(ua.as_str()).await;
+        if self.cfg.stealth() && !s.instance.external && !s.instance.native {
+            if let Some(ua) = &s.instance.ua {
+                let _ = page.set_user_agent(ua.as_str()).await;
+            }
+            let _ = page
+                .evaluate_on_new_document("Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined });")
+                .await;
         }
-        let _ = page
-            .evaluate_on_new_document("Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined });")
-            .await;
         let tab = Arc::new(Tab { id: id.clone(), session_id: s.id.clone(), page, window_id, log });
         self.tabs.write().insert(id.clone(), tab.clone());
         {
@@ -806,6 +1011,9 @@ impl Manager {
     }
 
     async fn setup_downloads(&self, inst: &Arc<Instance>, ctx: Option<BrowserContextId>) {
+        if inst.external {
+            return;
+        }
         use chromiumoxide::cdp::browser_protocol::browser::{SetDownloadBehaviorBehavior, SetDownloadBehaviorParams};
         let dir = self.downloads_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -866,6 +1074,9 @@ impl Manager {
     }
 
     pub async fn restart_profile_if_running(&self, profile: &str) -> Result<()> {
+        if self.connected() {
+            bail!("not available in connect mode: the external browser is not launched by this server");
+        }
         if self.instances.lock().await.contains_key(profile) {
             self.restart_profile(profile).await?;
         }
@@ -896,7 +1107,7 @@ impl Manager {
             let _ = i.browser.execute(CloseParams::default()).await;
         }
         // wait for Chrome to release the profile lock
-        let lock = self.cfg.data_dir.join("profiles").join(profile).join("SingletonLock");
+        let lock = self.cfg.data_dir.join(if self.cfg.native() { "native-profiles" } else { "profiles" }).join(profile).join("SingletonLock");
         for _ in 0..40 {
             if std::fs::symlink_metadata(&lock).is_err() { break; }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -913,6 +1124,9 @@ impl Manager {
     // ---------------------------------------------------------------- profiles
 
     pub async fn delete_profile(&self, name: &str) -> Result<()> {
+        if self.connected() {
+            bail!("not available in connect mode");
+        }
         validate_profile(name)?;
         if self.sessions().iter().any(|s| s.profile == name && !s.incognito) {
             bail!("profile `{name}` has open sessions; close them first");
@@ -933,6 +1147,9 @@ impl Manager {
     pub async fn shutdown(&self) {
         let insts: Vec<_> = self.instances.lock().await.drain().map(|(_, v)| v).collect();
         for i in insts {
+            if i.external {
+                continue; // just disconnect
+            }
             let _ = tokio::time::timeout(Duration::from_secs(5), i.browser.execute(CloseParams::default())).await;
             if let Some(d) = &i.tmp_dir {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -940,6 +1157,7 @@ impl Manager {
             }
             tracing::info!("closed Chrome `{}`", i.key);
         }
+        crate::native::shutdown_display();
     }
 }
 
@@ -1041,6 +1259,9 @@ pub fn dev_shm_writable() -> bool {
 impl Manager {
     /// Close every Chrome so changed launch settings apply; sessions are reopened with their tabs.
     pub async fn restart_all(&self) -> Result<()> {
+        if self.connected() {
+            return Ok(()); // never restart someone else's browser
+        }
         let keys: Vec<String> = self.instances.lock().await.keys().cloned().collect();
         for k in keys {
             if k == INCOGNITO_KEY {
@@ -1065,5 +1286,16 @@ impl ChromeArgs for chromiumoxide::browser::BrowserConfigBuilder {
             .filter_map(|s| s.trim_start_matches('-').split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
             .collect();
         self.args(keys).args(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if let Some(c) = &self.child
+            && let Ok(mut c) = c.lock()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }

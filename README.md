@@ -14,6 +14,8 @@ agent resumes. Works on a phone (tap = mouse, field tap opens your phone keyboar
 - 🗂 **Profiles & sessions**: persistent profiles (logins survive restarts), incognito sessions, multi-tab, windows — all in SQLite
 - 🧩 **Extensions**: install from Chrome Web Store / CRX / ZIP / folder, enable, disable, remove, open popup/options, chrome.storage
 - ☁️ **Local or remote**: stdio for Claude Desktop/Code, Streamable HTTP for VPS/cloud, **built-in Cloudflare tunnel** (also startable by the agent: `tunnel_start`)
+- 🧑‍💻 **Native mode** (`--native`): your installed Google Chrome, headful on a private Xvfb, non-root, minimal flags, nothing injected — see [docs/native-mode.md](docs/native-mode.md)
+- 🔌 **Connect mode** (`--connect`): drive a browser that is already running — see [docs/connect-mode.md](docs/connect-mode.md)
 - 🐳 **Container-safe**: falls back automatically when `/dev/shm` or the Chrome sandbox are unavailable (Codex cloud, Docker, CI)
 - ⬆️ **Self-update**: `browser-use-mcp update` / `server_update`
 - 🖥 **TUI dashboard** when run in a terminal (status, endpoints, QR code, sessions, live activity, logs)
@@ -164,6 +166,17 @@ browser-use-mcp --tunnel-token <TOKEN>         # named tunnel on your domain (Ze
 A token is generated automatically whenever the server is reachable from outside. When an agent starts the
 server over stdio, the mirror is at **http://127.0.0.1:7878** (the agent can also call `mirror_url`).
 
+## Which browser?
+
+| Mode | Browser | Good for |
+|---|---|---|
+| default | built-in Chrome for Testing, headless | automation, scraping, testing — works everywhere, nothing to install |
+| `--native` | your installed Google Chrome, headful | sites that reject automated browsers (Google sign-in, banks); log in yourself once via the mirror |
+| `--connect` | a browser that is already running | reusing an existing browser/profile (another app's WebView shim, a Chrome you started) |
+
+All three keep every tool, the mirror and takeover; desktop-only features (extensions, DevTools, incognito)
+depend on what the browser supports. Switch at runtime with `server_settings`.
+
 ## The mirror
 
 | Gesture (phone) | In Chrome |
@@ -221,6 +234,9 @@ browser”* → it calls `tunnel_start` and replies with a public mirror link yo
 | `--window` | `1280x800` | Viewport |
 | `--idle-release` | `4` | Seconds of human inactivity before the agent resumes |
 | `--jpeg-quality` | `70` | Mirror quality |
+| `--native` | off | Installed Google Chrome, headful (Xvfb if needed), non-root, minimal flags, no injection |
+| `--connect URL` | – | Drive an already-running browser (`ws://…/devtools/browser` or `http://host:9222`) |
+| `--stealth` | off | Built-in Chrome only: mask the headless user agent and `navigator.webdriver` |
 | `--stdio`, `--no-tui`, `--no-restore`, `--install-chrome`, `--no-sandbox` | | |
 
 Settings changed with `server_settings` are saved to `<data-dir>/settings.json`; CLI flags override them.

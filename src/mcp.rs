@@ -395,6 +395,12 @@ pub struct SettingsP {
     pub chrome_path: Option<String>,
     #[schemars(description = "Reopen persistent sessions on next start (CLI --no-restore = false).")]
     pub restore: Option<bool>,
+    #[schemars(description = "Native mode: installed Google Chrome, headful (private Xvfb if there is no display), non-root, minimal flags, nothing injected (CLI --native).")]
+    pub native: Option<bool>,
+    #[schemars(description = "Built-in Chrome only: mask the headless user agent and navigator.webdriver (CLI --stealth). Off by default.")]
+    pub stealth: Option<bool>,
+    #[schemars(description = "Connect mode: CDP endpoint of an already-running browser, e.g. ws://127.0.0.1:9223/devtools/browser or http://127.0.0.1:9222. Empty string = launch our own again (CLI --connect).")]
+    pub connect: Option<String>,
     #[schemars(description = "Save to settings.json so they survive restarts (default true).")]
     pub persist: Option<bool>,
     #[schemars(description = "Restart running Chrome processes so browser settings apply now (default true). Tabs are reopened.")]
@@ -1156,7 +1162,15 @@ impl BrowserMcp {
         let args = serde_json::to_value(json!({ "device": p.device, "width": p.width, "height": p.height, "dpr": p.dpr, "mobile": p.mobile,
             "user_agent": p.user_agent.as_ref().map(|_| "…"), "latitude": p.latitude, "longitude": p.longitude, "timezone": p.timezone,
             "locale": p.locale, "color_scheme": p.color_scheme, "network": p.network, "cpu_throttle": p.cpu_throttle, "reset": p.reset })).unwrap();
-        self.act("emulate", args, |_, _, tab| async move {
+        self.act("emulate", args, |app, s, tab| async move {
+            if (s.instance.native || s.instance.external || app.cfg.native())
+                && (p.user_agent.is_some() || p.timezone.is_some() || p.locale.is_some() || p.device.is_some())
+            {
+                return Err(anyhow!(
+                    "native/connect mode uses the browser as-is: user-agent, device, timezone and locale overrides are disabled. \
+                     Viewport size, geolocation, dark mode, network and CPU throttling still work."
+                ));
+            }
             let done = crate::emulate::apply(&tab.page, &p).await?;
             Ok(Out::text(format!("emulation: {}", done.join(", "))))
         })
@@ -1378,11 +1392,12 @@ impl BrowserMcp {
         Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&v["tunnel"]).unwrap())]))
     }
 
-    #[tool(description = "Change server settings at runtime: headed window, sandbox, viewport size, idle hand-back, mirror quality, Chrome path, session restore (CLI --headed --no-sandbox --window --idle-release --jpeg-quality --chrome --no-restore).")]
+    #[tool(description = "Change server settings at runtime: native mode (real installed Chrome, headful, nothing injected), connect to a running browser, headed window, sandbox, viewport, idle hand-back, mirror quality, Chrome path, stealth, session restore (CLI --native --connect --headed --no-sandbox --window --idle-release --jpeg-quality --chrome --stealth --no-restore).")]
     async fn server_settings(&self, Parameters(p): Parameters<SettingsP>) -> Result<CallToolResult, ErrorData> {
         let app = self.app.clone();
         let args = json!({ "headed": p.headed, "no_sandbox": p.no_sandbox, "window": p.window, "idle_release": p.idle_release,
-                           "jpeg_quality": p.jpeg_quality, "chrome_path": p.chrome_path, "restore": p.restore });
+                           "jpeg_quality": p.jpeg_quality, "chrome_path": p.chrome_path, "restore": p.restore,
+                           "native": p.native, "stealth": p.stealth, "connect": p.connect });
         self.manage("server_settings", args, async move { app.apply_settings(p).await }).await
     }
 

@@ -16,6 +16,7 @@ mod traces;
 mod tui;
 mod setup;
 mod server_api;
+mod native;
 mod update;
 
 use anyhow::{Context, Result};
@@ -121,6 +122,17 @@ struct Cli {
     /// Disable the terminal dashboard.
     #[arg(long, env = "BUM_NO_TUI")]
     no_tui: bool,
+    /// Drive an already-running browser instead of launching Chrome, e.g. ws://127.0.0.1:9223/devtools/browser
+    /// (Sutradara's Android WebView) or http://127.0.0.1:9222 (Chrome started with --remote-debugging-port).
+    #[arg(long, env = "BUM_CONNECT")]
+    connect: Option<String>,
+    /// Native mode: use the installed Google Chrome, headful (private Xvfb when there is no display),
+    /// as a non-root user, with minimal flags and nothing injected.
+    #[arg(long, env = "BUM_NATIVE")]
+    native: bool,
+    /// Built-in Chrome only: mask "HeadlessChrome" in the user agent and navigator.webdriver (off by default).
+    #[arg(long, env = "BUM_STEALTH")]
+    stealth: bool,
     /// Do not reopen persistent sessions from the previous run.
     #[arg(long)]
     no_restore: bool,
@@ -142,10 +154,16 @@ pub struct Settings {
     pub token: Option<String>,
     pub public_url: Option<String>,
     pub restore: bool,
+    /// Connect mode: drive an already-running browser (CDP endpoint) instead of launching Chrome.
+    pub connect: Option<String>,
+    /// Native mode: installed Google Chrome, headful (Xvfb if needed), non-root, minimal flags, no injection.
+    pub native: bool,
+    /// Opt-in masking for the built-in Chrome (user-agent without "Headless", hidden navigator.webdriver).
+    pub stealth: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { chrome: None, headed: false, no_sandbox: false, window: (1280, 800), idle_release_s: 4.0, jpeg_quality: 70, token: None, public_url: None, restore: true }
+        Self { chrome: None, headed: false, no_sandbox: false, window: (1280, 800), idle_release_s: 4.0, jpeg_quality: 70, token: None, public_url: None, restore: true, connect: None, native: false, stealth: false }
     }
 }
 
@@ -174,6 +192,9 @@ impl Config {
     pub fn idle_release(&self) -> Duration { Duration::from_secs_f64(self.s.read().idle_release_s.max(0.5)) }
     pub fn jpeg_quality(&self) -> i64 { self.s.read().jpeg_quality.clamp(1, 100) }
     pub fn token(&self) -> Option<String> { self.s.read().token.clone() }
+    pub fn connect(&self) -> Option<String> { self.s.read().connect.clone() }
+    pub fn native(&self) -> bool { self.s.read().native }
+    pub fn stealth(&self) -> bool { self.s.read().stealth }
 }
 
 pub struct App {
@@ -228,7 +249,7 @@ impl App {
     }
 }
 
-fn running_as_root() -> bool {
+pub fn running_as_root() -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
@@ -383,6 +404,9 @@ async fn main() -> Result<()> {
     if cli.no_sandbox || running_as_root() { st.no_sandbox = true; }
     if cli.no_restore { st.restore = false; }
     if cli.public_url.is_some() { st.public_url = cli.public_url.clone(); }
+    if cli.native { st.native = true; }
+    if cli.stealth { st.stealth = true; }
+    if let Some(c) = &cli.connect { st.connect = (!c.trim().is_empty()).then(|| c.trim().to_string()); }
     let public = (cli.http.is_some() && !local_http) || cli.tunnel || cli.tunnel_token.is_some();
     st.token = match &cli.token {
         Some(t) => Some(t.clone()),

@@ -1,6 +1,6 @@
 [package]
 name = "browser-use-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Browser-use MCP server with embedded Chrome, live mirror and seamless human takeover"
 license = "MIT"
@@ -49,3 +49,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[patch.crates-io]
+# chromiumoxide 0.9.1 + a "minimal" switch for native mode (see vendor/chromiumoxide/src/handler/mod.rs)
+chromiumoxide = { path = "vendor/chromiumoxide" }

@@ -28,8 +28,10 @@ impl App {
             },
             "listeners": self.listeners.lock().keys().cloned().collect::<Vec<_>>(),
             "token_set": s.token.is_some(),
+            "backend": self.mgr.backend_name(),
             "chrome": {
                 "built_in": crate::chrome::is_embedded(),
+                "system_chrome": crate::native::system_chrome(),
                 "override": s.chrome,
                 "container_safe_mode": self.mgr.safe_mode(),
                 "dev_shm_writable": crate::manager::dev_shm_writable(),
@@ -38,6 +40,7 @@ impl App {
             "settings": {
                 "headed": s.headed, "no_sandbox": s.no_sandbox, "window": format!("{}x{}", s.window.0, s.window.1),
                 "idle_release_s": s.idle_release_s, "jpeg_quality": s.jpeg_quality, "public_url": s.public_url, "restore": s.restore,
+                "native": s.native, "stealth": s.stealth, "connect": s.connect,
             },
             "sessions": self.mgr.sessions().len(),
         })
@@ -134,6 +137,14 @@ impl App {
             if let Some(v) = p.jpeg_quality { s.jpeg_quality = v.clamp(1, 100); changed.push(format!("jpeg_quality={v}")); }
             if let Some(v) = chrome.clone() { changed.push(format!("chrome={}", v.as_ref().map(|p| p.display().to_string()).unwrap_or("built-in".into()))); s.chrome = v; browser = true; }
             if let Some(v) = p.restore { s.restore = v; changed.push(format!("restore={v}")); }
+            if let Some(v) = p.native { s.native = v; changed.push(format!("native={v}")); browser = true; }
+            if let Some(v) = p.stealth { s.stealth = v; changed.push(format!("stealth={v}")); browser = true; }
+            if let Some(v) = &p.connect {
+                let v = v.trim().to_string();
+                changed.push(if v.is_empty() { "connect=off".into() } else { format!("connect={v}") });
+                s.connect = (!v.is_empty()).then_some(v);
+                browser = true;
+            }
         });
         if changed.is_empty() {
             return Ok("nothing to change; current settings:\n".to_string() + &serde_json::to_string_pretty(&self.info().await["settings"])?);
@@ -143,7 +154,12 @@ impl App {
         }
         let mut out = format!("updated: {}", changed.join(", "));
         if browser {
-            if p.restart_browsers.unwrap_or(true) {
+            if p.native.is_some() || p.connect.is_some() {
+                // backend switched: drop every browser/session of the old backend (an external browser is only detached)
+                self.mgr.switch_backend().await;
+                let _ = self.mgr.ensure_session().await?;
+                out.push_str(&format!(" — now using {}", self.mgr.backend_name()));
+            } else if p.restart_browsers.unwrap_or(true) {
                 self.mgr.restart_all().await?;
                 out.push_str(" — Chrome restarted, sessions and tabs reopened (incognito sessions keep the old settings until closed)");
             } else {
